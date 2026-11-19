@@ -1,0 +1,936 @@
+"""Train and evaluate RecoFoundation Transformer v1 (direct and multiscale arms)."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import os
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Prevent src/tokenize.py from shadowing Python's standard-library tokenize module.
+_script_dir = Path(__file__).resolve().parent
+_repo_root = _script_dir.parent
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != _script_dir]
+if str(_repo_root) not in sys.path:
+    sys.path.insert(0, str(_repo_root))
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+
+from src.dataset import (  # noqa: E402
+    DEFAULT_DATA_DIR,
+    DEFAULT_GENRE_MAP_PATH,
+    DEFAULT_MAX_LEN,
+    DEFAULT_TOKEN_GENRES_PATH,
+    SequenceData,
+    build_train_loader,
+    load_genre_mapping,
+)
+from src.metrics import evaluate_ranking  # noqa: E402
+from src.model import (  # noqa: E402
+    DEFAULT_DROPOUT,
+    DEFAULT_EMBED_DIM,
+    DEFAULT_NUM_HEADS,
+    DEFAULT_NUM_LAYERS,
+    DEFAULT_WINDOW_SIZE,
+    RecoFoundationTransformerV1,
+)
+
+SASREC_TEST_NDCG10 = 0.069309
+DEFAULT_CHECKPOINT_DIR = Path("~/data/movielens/processed/checkpoints").expanduser()
+DEFAULT_RESULTS_PATH = _repo_root / "results" / "transformer_v1.md"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--mode",
+        type=str,
+        required=True,
+        choices=["direct", "multiscale"],
+        help="Training arm: direct item prediction or two-stage multiscale.",
+    )
+    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
+    parser.add_argument("--checkpoint-dir", type=Path, default=DEFAULT_CHECKPOINT_DIR)
+    parser.add_argument(
+        "--checkpoint-name",
+        type=str,
+        default=None,
+        help="Optional checkpoint filename override inside --checkpoint-dir.",
+    )
+    parser.add_argument("--genre-map-path", type=Path, default=DEFAULT_GENRE_MAP_PATH)
+    parser.add_argument(
+        "--token-genres-path", type=Path, default=DEFAULT_TOKEN_GENRES_PATH
+    )
+    parser.add_argument("--results-path", type=Path, default=DEFAULT_RESULTS_PATH)
+    parser.add_argument(
+        "--no-write-results",
+        action="store_true",
+        help="Do not update results/transformer_v1.md after training.",
+    )
+
+    # Model hyperparameters
+    parser.add_argument("--embed-dim", type=int, default=DEFAULT_EMBED_DIM)
+    parser.add_argument("--max-len", type=int, default=DEFAULT_MAX_LEN)
+    parser.add_argument("--num-layers", type=int, default=DEFAULT_NUM_LAYERS)
+    parser.add_argument("--num-heads", type=int, default=DEFAULT_NUM_HEADS)
+    parser.add_argument("--window-size", type=int, default=DEFAULT_WINDOW_SIZE)
+    parser.add_argument("--dropout", type=float, default=DEFAULT_DROPOUT)
+
+    # Training hyperparameters
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--eval-batch-size", type=int, default=512)
+    parser.add_argument("--num-negatives", type=int, default=256)
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--stage1-epochs", type=int, default=5)
+    parser.add_argument("--stage2-epochs", type=int, default=25)
+    parser.add_argument("--patience", type=int, default=6)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--precision",
+        type=str,
+        choices=["bf16", "fp32"],
+        default="bf16",
+        help="Compute precision on CUDA (bf16 autocast with fp32 weights/loss, or fp32).",
+    )
+
+    # Smoke-test / subset options (None means full dataset and full epochs)
+    parser.add_argument(
+        "--max-users",
+        type=int,
+        default=None,
+        help="Optional cap on loaded users for smoke testing.",
+    )
+    parser.add_argument(
+        "--eval-users",
+        type=int,
+        default=None,
+        help="Optional cap on evaluated users for smoke testing.",
+    )
+    parser.add_argument(
+        "--max-steps-per-epoch",
+        type=int,
+        default=None,
+        help="Optional cap on optimizer steps per epoch for smoke testing.",
+    )
+    parser.add_argument(
+        "--verify-reload",
+        action="store_true",
+        help="Re-run validation after reloading best checkpoint from disk to verify match.",
+    )
+    return parser.parse_args()
+
+
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def sync_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def autocast_ctx(device: torch.device, use_bf16: bool):
+    if device.type == "cuda" and use_bf16:
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def peak_gpu_mb(device: torch.device) -> float:
+    if device.type != "cuda":
+        return 0.0
+    return torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+
+
+@torch.no_grad()
+def _in_sorted_history(
+    users: torch.Tensor,
+    candidates: torch.Tensor,
+    offsets_gpu: torch.Tensor,
+    sorted_tokens_gpu: torch.Tensor,
+    max_search_steps: int,
+) -> torch.Tensor:
+    """Vectorized GPU binary search checking if candidates[i] is in users[i]'s sorted history."""
+    lo = offsets_gpu[users]
+    hi = offsets_gpu[users + 1]
+    end = hi
+    max_idx = sorted_tokens_gpu.numel() - 1
+    for _ in range(max_search_steps):
+        mid = ((lo + hi) >> 1).clamp_max(max_idx)
+        val = sorted_tokens_gpu[mid]
+        active = lo < hi
+        less = val < candidates
+        lo = torch.where(active & less, mid + 1, lo)
+        hi = torch.where(active & ~less, mid, hi)
+    clamped_lo = lo.clamp_max(max_idx)
+    return (lo < end) & (sorted_tokens_gpu[clamped_lo] == candidates)
+
+
+@torch.no_grad()
+def sample_user_negatives_gpu(
+    user_ids: torch.Tensor,
+    num_negatives: int,
+    num_items: int,
+    offsets_gpu: torch.Tensor,
+    sorted_tokens_gpu: torch.Tensor,
+    max_search_steps: int,
+) -> torch.Tensor:
+    """Sample num_negatives tokens in [1, num_items] per user not in that user's training history."""
+    bsz = user_ids.numel()
+    users_flat = user_ids.unsqueeze(1).expand(bsz, num_negatives).reshape(-1)
+    neg = torch.randint(
+        1,
+        num_items + 1,
+        (users_flat.numel(),),
+        device=user_ids.device,
+        dtype=torch.int32,
+    )
+    colliding = _in_sorted_history(
+        users_flat, neg, offsets_gpu, sorted_tokens_gpu, max_search_steps
+    )
+    while colliding.any():
+        idx = torch.nonzero(colliding, as_tuple=True)[0]
+        resamp = torch.randint(
+            1,
+            num_items + 1,
+            (idx.numel(),),
+            device=user_ids.device,
+            dtype=torch.int32,
+        )
+        neg[idx] = resamp
+        still_bad = _in_sorted_history(
+            users_flat[idx], resamp, offsets_gpu, sorted_tokens_gpu, max_search_steps
+        )
+        colliding = torch.zeros_like(colliding)
+        colliding[idx] = still_bad
+    return neg.view(bsz, num_negatives).long()
+
+
+def compute_sampled_softmax_loss(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    neg_ids: torch.Tensor,
+    item_emb: nn.Embedding,
+) -> torch.Tensor:
+    """Sampled softmax cross-entropy over 1 positive + K negatives at all non-padding positions."""
+    valid = targets != 0
+    neg_embs = item_emb(neg_ids)  # (B, K, D)
+    neg_logits = torch.bmm(hidden.float(), neg_embs.float().transpose(1, 2))  # (B, T, K)
+
+    h_valid = hidden[valid].float()  # (N_valid, D)
+    pos_valid = targets[valid].long()  # (N_valid,)
+    pos_embs = item_emb(pos_valid).float()  # (N_valid, D)
+    pos_logits = (h_valid * pos_embs).sum(dim=-1, keepdim=True)  # (N_valid, 1)
+    neg_logits_valid = neg_logits[valid]  # (N_valid, K)
+
+    logits = torch.cat([pos_logits, neg_logits_valid], dim=1)  # (N_valid, K + 1)
+    labels = torch.zeros(logits.shape[0], dtype=torch.long, device=logits.device)
+    return F.cross_entropy(logits, labels)
+
+
+def compute_genre_loss(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    token_genres_gpu: torch.Tensor,
+    genre_head: nn.Linear,
+) -> torch.Tensor:
+    """Cross-entropy loss predicting next-movie primary genre at all non-padding positions."""
+    valid = targets != 0
+    h_valid = hidden[valid]
+    genre_targets = token_genres_gpu[targets[valid].long()]
+    genre_logits = genre_head(h_valid).float()
+    return F.cross_entropy(genre_logits, genre_targets)
+
+
+def make_item_score_fn(
+    model: RecoFoundationTransformerV1,
+    data: SequenceData,
+    *,
+    split: str,
+    max_len: int,
+    device: torch.device,
+    use_bf16: bool,
+):
+    @torch.no_grad()
+    def score_fn(start: int, end: int) -> torch.Tensor:
+        tokens, ratings, gap_buckets = data.get_eval_batch(
+            start, end, split=split, max_len=max_len
+        )
+        tokens = tokens.to(device, non_blocking=True)
+        ratings = ratings.to(device, non_blocking=True)
+        gap_buckets = gap_buckets.to(device, non_blocking=True)
+        with autocast_ctx(device, use_bf16):
+            h_last = model.encode(tokens, ratings, gap_buckets)[:, -1, :]
+        return model.score_all_items(h_last)
+
+    return score_fn
+
+
+@torch.no_grad()
+def evaluate_val_genre_accuracy(
+    model: RecoFoundationTransformerV1,
+    genre_head: nn.Linear,
+    data: SequenceData,
+    token_genres_gpu: torch.Tensor,
+    *,
+    max_len: int,
+    device: torch.device,
+    use_bf16: bool,
+    batch_size: int,
+    num_eval_users: int | None,
+) -> float:
+    """Compute top-1 accuracy of predicting validation_token's primary genre."""
+    n = data.num_users if num_eval_users is None else min(num_eval_users, data.num_users)
+    correct = 0
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        tokens, ratings, gap_buckets = data.get_eval_batch(
+            start, end, split="val", max_len=max_len
+        )
+        tokens = tokens.to(device, non_blocking=True)
+        ratings = ratings.to(device, non_blocking=True)
+        gap_buckets = gap_buckets.to(device, non_blocking=True)
+        with autocast_ctx(device, use_bf16):
+            h_last = model.encode(tokens, ratings, gap_buckets)[:, -1, :]
+        logits = genre_head(h_last.float())
+        preds = logits.argmax(dim=-1)
+        val_toks = torch.from_numpy(
+            data.val_tokens[start:end].astype(np.int64, copy=False)
+        ).to(device=device, non_blocking=True)
+        targets = token_genres_gpu[val_toks]
+        correct += int((preds == targets).sum().item())
+    return correct / n
+
+
+def save_checkpoint(
+    checkpoint_path: Path,
+    model: RecoFoundationTransformerV1,
+    *,
+    mode: str,
+    seed: int,
+    best_epoch: int,
+    best_val_metrics: dict[str, float],
+    trainable_params: int,
+) -> None:
+    """Atomically save model weights and metadata to checkpoint_path."""
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "model_config": model.config_dict(),
+        "mode": mode,
+        "seed": seed,
+        "best_epoch": best_epoch,
+        "best_val_metrics": best_val_metrics,
+        "trainable_params": trainable_params,
+    }
+    tmp_path = checkpoint_path.with_suffix(checkpoint_path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, checkpoint_path)
+
+
+def load_checkpoint(
+    checkpoint_path: Path,
+    device: torch.device,
+) -> tuple[RecoFoundationTransformerV1, dict[str, Any]]:
+    """Reload a Transformer v1 model and metadata from disk."""
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    model = RecoFoundationTransformerV1(**ckpt["model_config"]).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+    return model, ckpt
+
+
+def run_item_epoch(
+    model: RecoFoundationTransformerV1,
+    optimizer: torch.optim.Optimizer,
+    data: SequenceData,
+    offsets_gpu: torch.Tensor,
+    sorted_tokens_gpu: torch.Tensor,
+    *,
+    batch_size: int,
+    max_len: int,
+    num_negatives: int,
+    seed: int,
+    epoch_seed_offset: int,
+    device: torch.device,
+    use_bf16: bool,
+    max_steps: int | None,
+) -> tuple[float, float, int]:
+    """Run one training epoch of sampled-softmax item prediction."""
+    model.train()
+    loader = build_train_loader(
+        data,
+        batch_size=batch_size,
+        max_len=max_len,
+        shuffle=True,
+        seed=seed,
+        epoch=epoch_seed_offset,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    total_loss = 0.0
+    num_steps = 0
+    num_seqs = 0
+
+    sync_device(device)
+    t0 = time.perf_counter()
+
+    for batch in loader:
+        user_ids = batch["user_ids"].to(device, non_blocking=True)
+        tokens = batch["tokens"].to(device, non_blocking=True)
+        ratings = batch["ratings"].to(device, non_blocking=True)
+        gap_buckets = batch["gap_buckets"].to(device, non_blocking=True)
+        targets = batch["targets"].to(device, non_blocking=True)
+
+        neg_ids = sample_user_negatives_gpu(
+            user_ids,
+            num_negatives,
+            data.num_items,
+            offsets_gpu,
+            sorted_tokens_gpu,
+            data.max_search_steps,
+        )
+
+        optimizer.zero_grad(set_to_none=True)
+        with autocast_ctx(device, use_bf16):
+            hidden = model.encode(tokens, ratings, gap_buckets)
+        loss = compute_sampled_softmax_loss(hidden, targets, neg_ids, model.item_emb)
+        loss.backward()
+        optimizer.step()
+
+        total_loss += float(loss.detach().item())
+        num_steps += 1
+        num_seqs += int(tokens.shape[0])
+
+        if max_steps is not None and num_steps >= max_steps:
+            break
+
+    sync_device(device)
+    elapsed = max(time.perf_counter() - t0, 1e-9)
+    return total_loss / max(num_steps, 1), num_seqs / elapsed, num_steps
+
+
+def run_genre_epoch(
+    model: RecoFoundationTransformerV1,
+    genre_head: nn.Linear,
+    optimizer: torch.optim.Optimizer,
+    data: SequenceData,
+    token_genres_gpu: torch.Tensor,
+    *,
+    batch_size: int,
+    max_len: int,
+    seed: int,
+    epoch_seed_offset: int,
+    device: torch.device,
+    use_bf16: bool,
+    max_steps: int | None,
+) -> tuple[float, float, int]:
+    """Run one Stage 1 training epoch of next-movie primary genre prediction."""
+    model.train()
+    genre_head.train()
+    loader = build_train_loader(
+        data,
+        batch_size=batch_size,
+        max_len=max_len,
+        shuffle=True,
+        seed=seed,
+        epoch=epoch_seed_offset,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    total_loss = 0.0
+    num_steps = 0
+    num_seqs = 0
+
+    sync_device(device)
+    t0 = time.perf_counter()
+
+    for batch in loader:
+        tokens = batch["tokens"].to(device, non_blocking=True)
+        ratings = batch["ratings"].to(device, non_blocking=True)
+        gap_buckets = batch["gap_buckets"].to(device, non_blocking=True)
+        targets = batch["targets"].to(device, non_blocking=True)
+
+        optimizer.zero_grad(set_to_none=True)
+        with autocast_ctx(device, use_bf16):
+            hidden = model.encode(tokens, ratings, gap_buckets)
+        loss = compute_genre_loss(hidden, targets, token_genres_gpu, genre_head)
+        loss.backward()
+        optimizer.step()
+
+        total_loss += float(loss.detach().item())
+        num_steps += 1
+        num_seqs += int(tokens.shape[0])
+
+        if max_steps is not None and num_steps >= max_steps:
+            break
+
+    sync_device(device)
+    elapsed = max(time.perf_counter() - t0, 1e-9)
+    return total_loss / max(num_steps, 1), num_seqs / elapsed, num_steps
+
+
+def _parse_existing_results_table(results_path: Path) -> dict[str, dict[str, str]]:
+    """Parse existing arm rows from results/transformer_v1.md if present."""
+    if not results_path.is_file():
+        return {}
+    rows: dict[str, dict[str, str]] = {}
+    for line in results_path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("| "):
+            continue
+        parts = [p.strip() for p in line.strip("|").split("|")]
+        if len(parts) != 14 or parts[0] in ("Mode", "---"):
+            continue
+        mode = parts[0]
+        rows[mode] = {
+            "line": line,
+            "test_ndcg10": parts[9],
+        }
+    return rows
+
+
+def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
+    """Create or update results/transformer_v1.md with one row per training arm."""
+    existing = _parse_existing_results_table(results_path)
+    formatted_line = (
+        f"| {row['mode']} | {row['seed']} | {row['key_settings']} | {row['trainable_params']:,} | "
+        f"{row['best_epoch']} | {row['val_hr10']:.6f} | {row['val_ndcg10']:.6f} | {row['val_mrr10']:.6f} | "
+        f"{row['test_hr10']:.6f} | {row['test_ndcg10']:.6f} | {row['test_mrr10']:.6f} | "
+        f"{row['runtime_s']:.1f}s | {row['peak_gpu_mb']:.1f} MiB | `{row['checkpoint_path']}` |"
+    )
+    existing[row["mode"]] = {
+        "line": formatted_line,
+        "test_ndcg10": f"{row['test_ndcg10']:.6f}",
+    }
+
+    gpu_name = (
+        torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+    )
+    ordered_modes = [m for m in ("direct", "multiscale") if m in existing]
+    for m in sorted(existing):
+        if m not in ordered_modes:
+            ordered_modes.append(m)
+
+    lines = [
+        "# Part 3 Transformer v1 Results",
+        "",
+        "Full-catalog ranking evaluation on MovieLens 25M (162,541 users, 59,047 item tokens, token 0 reserved for padding).",
+        "All runs use the frozen evaluation module in `src/metrics.py` with history masking.",
+        "",
+        f"- Date: {datetime.date.today().isoformat()}",
+        f"- PyTorch: `{torch.__version__}`",
+        f"- GPU: `{gpu_name}`",
+        f"- Baseline to beat (SASRec test NDCG@10): `{SASREC_TEST_NDCG10:.6f}`",
+        "",
+        "## Results Table",
+        "",
+        "| Mode | Seed | Key Settings | Params | Best Epoch | Val HR@10 | Val NDCG@10 | Val MRR@10 | Test HR@10 | Test NDCG@10 | Test MRR@10 | Runtime | Peak GPU Mem | Checkpoint Path |",
+        "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    ]
+
+    for m in ordered_modes:
+        lines.append(existing[m]["line"])
+
+    lines.extend(["", "## Comparison Against SASRec Baseline", ""])
+    for m in ordered_modes:
+        test_ndcg = float(existing[m]["test_ndcg10"])
+        diff = test_ndcg - SASREC_TEST_NDCG10
+        verdict = "beat" if test_ndcg > SASREC_TEST_NDCG10 else "did not beat"
+        lines.append(
+            f"- The `{m}` arm {verdict} the SASRec baseline "
+            f"(test NDCG@10 {test_ndcg:.6f} vs {SASREC_TEST_NDCG10:.6f}, delta {diff:+.6f})."
+        )
+
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    results_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def main() -> None:
+    args = parse_args()
+    set_seed(args.seed)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_bf16 = (
+        device.type == "cuda"
+        and args.precision == "bf16"
+        and torch.cuda.is_bf16_supported()
+    )
+    if device.type == "cuda" and not use_bf16:
+        torch.set_float32_matmul_precision("high")
+
+    t_start = time.perf_counter()
+    data = SequenceData.load(args.data_dir, max_users=args.max_users)
+    num_eval_users = (
+        data.num_users
+        if args.eval_users is None
+        else min(args.eval_users, data.num_users)
+    )
+
+    offsets_gpu = torch.from_numpy(data.train_offsets).to(device)
+    sorted_tokens_gpu = torch.from_numpy(data.sorted_history_tokens).to(device)
+
+    model = RecoFoundationTransformerV1(
+        num_items=data.num_items,
+        embed_dim=args.embed_dim,
+        max_len=args.max_len,
+        num_layers=args.num_layers,
+        num_heads=args.num_heads,
+        window_size=args.window_size,
+        dropout=args.dropout,
+    ).to(device)
+    trainable_params = model.count_trainable_parameters()
+
+    ckpt_filename = (
+        args.checkpoint_name
+        if args.checkpoint_name is not None
+        else f"transformer_v1_{args.mode}_seed{args.seed}.pt"
+    )
+    checkpoint_path = args.checkpoint_dir / ckpt_filename
+
+    val_eval_inputs = data.get_eval_inputs("val", num_eval_users=num_eval_users)
+    test_eval_inputs = data.get_eval_inputs("test", num_eval_users=num_eval_users)
+
+    print(
+        f"Mode={args.mode} | device={device} | precision={'bf16' if use_bf16 else 'fp32'} | "
+        f"users={data.num_users:,} (eval={num_eval_users:,}) | items={data.num_items:,} | "
+        f"trainable_params={trainable_params:,}",
+        flush=True,
+    )
+    print(
+        f"Config: dim={args.embed_dim}, max_len={args.max_len}, layers={args.num_layers}, "
+        f"heads={args.num_heads}, window={args.window_size}, dropout={args.dropout}, "
+        f"lr={args.lr}, batch_size={args.batch_size}, neg={args.num_negatives}, "
+        f"patience={args.patience}, seed={args.seed}",
+        flush=True,
+    )
+    print(f"Checkpoint path: {checkpoint_path}", flush=True)
+
+    overall_peak_mb = 0.0
+    best_val_metrics: dict[str, float] | None = None
+    best_epoch = 0
+    epochs_no_improve = 0
+    global_epoch = 0
+
+    if args.mode == "multiscale":
+        genre_map, token_genres_np = load_genre_mapping(
+            genre_map_path=args.genre_map_path,
+            token_genres_path=args.token_genres_path,
+            items_path=args.data_dir / "items.parquet",
+        )
+        num_genres = int(genre_map["num_genres"])
+        token_genres_gpu = torch.from_numpy(token_genres_np.astype(np.int64)).to(device)
+
+        genre_head = nn.Linear(args.embed_dim, num_genres).to(device)
+        nn.init.normal_(genre_head.weight, mean=0.0, std=0.02)
+        nn.init.zeros_(genre_head.bias)
+        stage1_params = sum(p.numel() for p in genre_head.parameters() if p.requires_grad)
+        print(
+            f"Stage 1 (genre prediction): epochs={args.stage1_epochs}, "
+            f"num_genres={num_genres}, temp_genre_head_params={stage1_params:,}",
+            flush=True,
+        )
+
+        stage1_optimizer = torch.optim.Adam(
+            list(model.parameters()) + list(genre_head.parameters()),
+            lr=args.lr,
+            fused=(device.type == "cuda"),
+        )
+        val_score_fn = make_item_score_fn(
+            model, data, split="val", max_len=args.max_len, device=device, use_bf16=use_bf16
+        )
+
+        for s1_epoch in range(1, args.stage1_epochs + 1):
+            global_epoch += 1
+            ep_t0 = time.perf_counter()
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+
+            avg_loss, seqs_per_sec, steps_run = run_genre_epoch(
+                model,
+                genre_head,
+                stage1_optimizer,
+                data,
+                token_genres_gpu,
+                batch_size=args.batch_size,
+                max_len=args.max_len,
+                seed=args.seed,
+                epoch_seed_offset=global_epoch,
+                device=device,
+                use_bf16=use_bf16,
+                max_steps=args.max_steps_per_epoch,
+            )
+
+            model.eval()
+            genre_head.eval()
+            val_genre_acc = evaluate_val_genre_accuracy(
+                model,
+                genre_head,
+                data,
+                token_genres_gpu,
+                max_len=args.max_len,
+                device=device,
+                use_bf16=use_bf16,
+                batch_size=args.eval_batch_size,
+                num_eval_users=num_eval_users,
+            )
+            val_metrics = evaluate_ranking(
+                val_score_fn,
+                val_eval_inputs["targets"],
+                val_eval_inputs["history_offsets"],
+                val_eval_inputs["history_tokens"],
+                batch_size=args.eval_batch_size,
+                k=10,
+            )
+
+            ep_peak_mb = peak_gpu_mb(device)
+            overall_peak_mb = max(overall_peak_mb, ep_peak_mb)
+            ep_time = time.perf_counter() - ep_t0
+
+            print(
+                f"Stage 1 Epoch {s1_epoch:2d}/{args.stage1_epochs} (steps={steps_run}) | "
+                f"genre_loss={avg_loss:.4f} | val_genre_acc={val_genre_acc:.4f} | "
+                f"val HR@10={val_metrics['hr@10']:.5f} NDCG@10={val_metrics['ndcg@10']:.5f} "
+                f"MRR@10={val_metrics['mrr@10']:.5f} | {seqs_per_sec:.1f} seq/s | "
+                f"peak_gpu={ep_peak_mb:.1f} MiB | {ep_time:.1f}s",
+                flush=True,
+            )
+
+        # Remove the temporary genre head before Stage 2; shared trunk keeps its Stage 1 weights.
+        del genre_head
+        del stage1_optimizer
+        if args.stage2_epochs == 0:
+            best_val_metrics = val_metrics
+            best_epoch = global_epoch
+            save_checkpoint(
+                checkpoint_path,
+                model,
+                mode=args.mode,
+                seed=args.seed,
+                best_epoch=best_epoch,
+                best_val_metrics=best_val_metrics,
+                trainable_params=trainable_params,
+            )
+
+    item_epochs = args.epochs if args.mode == "direct" else args.stage2_epochs
+    if item_epochs > 0:
+        stage_label = "Direct" if args.mode == "direct" else "Stage 2"
+        print(
+            f"{stage_label} (item prediction): epochs={item_epochs}, patience={args.patience}",
+            flush=True,
+        )
+        optimizer = torch.optim.Adam(
+            model.parameters(),
+            lr=args.lr,
+            fused=(device.type == "cuda"),
+        )
+        val_score_fn = make_item_score_fn(
+            model, data, split="val", max_len=args.max_len, device=device, use_bf16=use_bf16
+        )
+
+        for ep in range(1, item_epochs + 1):
+            global_epoch += 1
+            ep_t0 = time.perf_counter()
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+
+            avg_loss, seqs_per_sec, steps_run = run_item_epoch(
+                model,
+                optimizer,
+                data,
+                offsets_gpu,
+                sorted_tokens_gpu,
+                batch_size=args.batch_size,
+                max_len=args.max_len,
+                num_negatives=args.num_negatives,
+                seed=args.seed,
+                epoch_seed_offset=global_epoch,
+                device=device,
+                use_bf16=use_bf16,
+                max_steps=args.max_steps_per_epoch,
+            )
+
+            model.eval()
+            val_metrics = evaluate_ranking(
+                val_score_fn,
+                val_eval_inputs["targets"],
+                val_eval_inputs["history_offsets"],
+                val_eval_inputs["history_tokens"],
+                batch_size=args.eval_batch_size,
+                k=10,
+            )
+
+            ep_peak_mb = peak_gpu_mb(device)
+            overall_peak_mb = max(overall_peak_mb, ep_peak_mb)
+            ep_time = time.perf_counter() - ep_t0
+
+            improved = (
+                best_val_metrics is None
+                or val_metrics["ndcg@10"] > best_val_metrics["ndcg@10"]
+            )
+            if improved:
+                best_val_metrics = val_metrics
+                best_epoch = global_epoch
+                epochs_no_improve = 0
+                save_checkpoint(
+                    checkpoint_path,
+                    model,
+                    mode=args.mode,
+                    seed=args.seed,
+                    best_epoch=best_epoch,
+                    best_val_metrics=best_val_metrics,
+                    trainable_params=trainable_params,
+                )
+                marker = " *best*"
+            else:
+                epochs_no_improve += 1
+                marker = ""
+
+            print(
+                f"{stage_label} Epoch {ep:2d}/{item_epochs} (global={global_epoch:2d}, steps={steps_run}) | "
+                f"loss={avg_loss:.4f} | val HR@10={val_metrics['hr@10']:.5f} "
+                f"NDCG@10={val_metrics['ndcg@10']:.5f} MRR@10={val_metrics['mrr@10']:.5f} | "
+                f"{seqs_per_sec:.1f} seq/s | peak_gpu={ep_peak_mb:.1f} MiB | "
+                f"{ep_time:.1f}s{marker}",
+                flush=True,
+            )
+
+            if epochs_no_improve >= args.patience:
+                print(
+                    f"Early stopping at {stage_label} epoch {ep} "
+                    f"(best global epoch {best_epoch}, patience {args.patience}).",
+                    flush=True,
+                )
+                break
+
+    if best_val_metrics is None or not checkpoint_path.is_file():
+        raise RuntimeError("Training finished without producing a checkpoint.")
+
+    # Reload best checkpoint from disk into a fresh model instance for test evaluation.
+    reloaded_model, ckpt = load_checkpoint(checkpoint_path, device)
+    print(
+        f"Reloaded best checkpoint from {checkpoint_path} "
+        f"(best_epoch={ckpt['best_epoch']}, params={ckpt['trainable_params']:,}).",
+        flush=True,
+    )
+
+    if args.verify_reload:
+        reload_val_score_fn = make_item_score_fn(
+            reloaded_model,
+            data,
+            split="val",
+            max_len=args.max_len,
+            device=device,
+            use_bf16=use_bf16,
+        )
+        reload_val_metrics = evaluate_ranking(
+            reload_val_score_fn,
+            val_eval_inputs["targets"],
+            val_eval_inputs["history_offsets"],
+            val_eval_inputs["history_tokens"],
+            batch_size=args.eval_batch_size,
+            k=10,
+        )
+        ndcg_diff = abs(reload_val_metrics["ndcg@10"] - best_val_metrics["ndcg@10"])
+        if ndcg_diff > 1e-6:
+            raise AssertionError(
+                f"Reloaded validation NDCG@10 mismatch: "
+                f"{reload_val_metrics['ndcg@10']:.8f} vs {best_val_metrics['ndcg@10']:.8f}"
+            )
+        print(
+            f"Reload verification passed: val NDCG@10={reload_val_metrics['ndcg@10']:.6f} "
+            f"(diff={ndcg_diff:.2e}).",
+            flush=True,
+        )
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    test_score_fn = make_item_score_fn(
+        reloaded_model,
+        data,
+        split="test",
+        max_len=args.max_len,
+        device=device,
+        use_bf16=use_bf16,
+    )
+    test_metrics = evaluate_ranking(
+        test_score_fn,
+        test_eval_inputs["targets"],
+        test_eval_inputs["history_offsets"],
+        test_eval_inputs["history_tokens"],
+        extra_history_tokens=test_eval_inputs["extra_history_tokens"],
+        batch_size=args.eval_batch_size,
+        k=10,
+    )
+    overall_peak_mb = max(overall_peak_mb, peak_gpu_mb(device))
+    total_runtime = time.perf_counter() - t_start
+
+    is_full_run = (
+        args.max_users is None
+        and args.eval_users is None
+        and args.max_steps_per_epoch is None
+    )
+    if args.mode == "direct":
+        schedule_str = f"epochs={args.epochs}"
+    else:
+        schedule_str = f"stage1={args.stage1_epochs}, stage2={args.stage2_epochs}"
+    key_settings = (
+        f"dim={args.embed_dim}, max_len={args.max_len}, layers={args.num_layers}, "
+        f"heads={args.num_heads}, window={args.window_size}, dropout={args.dropout}, "
+        f"lr={args.lr}, batch_size={args.batch_size}, neg={args.num_negatives}, "
+        f"{schedule_str}, patience={args.patience}, prec={'bf16' if use_bf16 else 'fp32'}"
+    )
+
+    print(f"\n=== Transformer v1 ({args.mode}) Summary ===", flush=True)
+    print(f"Date:             {datetime.date.today().isoformat()}")
+    print(f"Trainable params: {trainable_params:,}")
+    print(f"Key settings:     {key_settings}")
+    print(f"Best epoch:       {best_epoch}")
+    print(
+        f"Validation:       HR@10={best_val_metrics['hr@10']:.6f}, "
+        f"NDCG@10={best_val_metrics['ndcg@10']:.6f}, "
+        f"MRR@10={best_val_metrics['mrr@10']:.6f}"
+    )
+    print(
+        f"Test:             HR@10={test_metrics['hr@10']:.6f}, "
+        f"NDCG@10={test_metrics['ndcg@10']:.6f}, "
+        f"MRR@10={test_metrics['mrr@10']:.6f}"
+    )
+    print(f"Runtime:          {total_runtime:.1f}s")
+    print(f"Peak GPU memory:  {overall_peak_mb:.1f} MiB ({overall_peak_mb / 1024.0:.2f} GiB)")
+    print(f"Checkpoint:       {checkpoint_path}")
+
+    if is_full_run and not args.no_write_results:
+        row = {
+            "mode": args.mode,
+            "seed": args.seed,
+            "key_settings": key_settings,
+            "trainable_params": trainable_params,
+            "best_epoch": best_epoch,
+            "val_hr10": best_val_metrics["hr@10"],
+            "val_ndcg10": best_val_metrics["ndcg@10"],
+            "val_mrr10": best_val_metrics["mrr@10"],
+            "test_hr10": test_metrics["hr@10"],
+            "test_ndcg10": test_metrics["ndcg@10"],
+            "test_mrr10": test_metrics["mrr@10"],
+            "runtime_s": total_runtime,
+            "peak_gpu_mb": overall_peak_mb,
+            "checkpoint_path": str(checkpoint_path),
+        }
+        update_results_markdown(args.results_path, row)
+        print(f"Updated results table at {args.results_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -26,12 +26,6 @@ DEFAULT_GENRE_MAP_PATH = _script_dir / "genre_map.json"
 DEFAULT_TOKEN_GENRES_PATH = _script_dir / "token_genres.npy"
 DEFAULT_MAX_LEN = 500
 
-# sequences.parquet stores validation_token without validation_rating or validation_gap_bucket.
-# When appending validation_token for test evaluation, use rating 0.0 (padding index 0,
-# zero vector) and gap bucket 1 (same_day, the 94.3% modal non-start gap bucket).
-TEST_APPEND_RATING = 0.0
-TEST_APPEND_GAP_BUCKET = 1
-
 
 def build_genre_mapping(
     items_path: Path = DEFAULT_DATA_DIR / "items.parquet",
@@ -126,6 +120,8 @@ class SequenceData:
         train_ratings: np.ndarray,
         train_gap_buckets: np.ndarray,
         val_tokens: np.ndarray,
+        val_ratings: np.ndarray,
+        val_gap_buckets: np.ndarray,
         test_tokens: np.ndarray,
         sorted_history_tokens: np.ndarray,
     ) -> None:
@@ -136,6 +132,8 @@ class SequenceData:
         self.train_ratings = train_ratings
         self.train_gap_buckets = train_gap_buckets
         self.val_tokens = val_tokens
+        self.val_ratings = val_ratings
+        self.val_gap_buckets = val_gap_buckets
         self.test_tokens = test_tokens
         self.sorted_history_tokens = sorted_history_tokens
 
@@ -161,6 +159,8 @@ class SequenceData:
                 "train_ratings",
                 "train_gap_buckets",
                 "validation_token",
+                "validation_rating",
+                "validation_gap_bucket",
                 "test_token",
             ],
         )
@@ -217,6 +217,16 @@ class SequenceData:
             dtype=np.int32,
             copy=True,
         )
+        val_ratings = np.array(
+            seq_table["validation_rating"].to_numpy(zero_copy_only=False),
+            dtype=np.float32,
+            copy=True,
+        )
+        val_gap_buckets = np.array(
+            seq_table["validation_gap_bucket"].to_numpy(zero_copy_only=False),
+            dtype=np.int8,
+            copy=True,
+        )
         test_tokens = np.array(
             seq_table["test_token"].to_numpy(zero_copy_only=False),
             dtype=np.int32,
@@ -233,6 +243,8 @@ class SequenceData:
             train_ratings=train_ratings,
             train_gap_buckets=train_gap_buckets,
             val_tokens=val_tokens,
+            val_ratings=val_ratings,
+            val_gap_buckets=val_gap_buckets,
             test_tokens=test_tokens,
             sorted_history_tokens=sorted_history_tokens,
         )
@@ -299,6 +311,8 @@ class SequenceData:
         src_ratings = self.train_ratings
         src_gaps = self.train_gap_buckets
         val_tokens = self.val_tokens
+        val_ratings = self.val_ratings
+        val_gap_buckets = self.val_gap_buckets
 
         if split == "val":
             for row, u in enumerate(range(start, end)):
@@ -321,8 +335,8 @@ class SequenceData:
                     ratings[row, dst : max_len - 1] = src_ratings[e - hist_take : e]
                     gap_buckets[row, dst : max_len - 1] = src_gaps[e - hist_take : e]
                 tokens[row, max_len - 1] = val_tokens[u]
-                ratings[row, max_len - 1] = TEST_APPEND_RATING
-                gap_buckets[row, max_len - 1] = TEST_APPEND_GAP_BUCKET
+                ratings[row, max_len - 1] = val_ratings[u]
+                gap_buckets[row, max_len - 1] = val_gap_buckets[u]
 
         return (
             torch.from_numpy(tokens),
@@ -411,6 +425,60 @@ def build_train_loader(
     )
 
 
+def verify_test_validation_append(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    *,
+    num_sample_users: int = 200,
+    max_len: int = DEFAULT_MAX_LEN,
+    seed: int = 42,
+) -> int:
+    """Assert that test-batch appended events match parquet validation_rating and validation_gap_bucket."""
+    if num_sample_users < 100:
+        raise ValueError(f"num_sample_users must be at least 100, got {num_sample_users}")
+
+    data = SequenceData.load(data_dir)
+    seq_table = pq.read_table(
+        data_dir / "sequences.parquet",
+        columns=["validation_token", "validation_rating", "validation_gap_bucket"],
+    )
+    pq_val_toks = seq_table["validation_token"].to_numpy(zero_copy_only=False)
+    pq_val_rats = seq_table["validation_rating"].to_numpy(zero_copy_only=False)
+    pq_val_gaps = seq_table["validation_gap_bucket"].to_numpy(zero_copy_only=False)
+
+    rng = np.random.default_rng(seed)
+    sample_size = min(num_sample_users, data.num_users)
+    sampled_users = np.sort(rng.choice(data.num_users, size=sample_size, replace=False))
+
+    for u in sampled_users:
+        idx = int(u)
+        toks, rats, gaps = data.get_eval_batch(idx, idx + 1, split="test", max_len=max_len)
+        last_tok = int(toks[0, -1].item())
+        last_rat = float(rats[0, -1].item())
+        last_gap = int(gaps[0, -1].item())
+        if last_tok != int(pq_val_toks[idx]):
+            raise AssertionError(
+                f"User {idx} test batch last token {last_tok} != parquet {int(pq_val_toks[idx])}"
+            )
+        if last_rat != float(pq_val_rats[idx]):
+            raise AssertionError(
+                f"User {idx} test batch last rating {last_rat} != parquet {float(pq_val_rats[idx])}"
+            )
+        if last_gap != int(pq_val_gaps[idx]):
+            raise AssertionError(
+                f"User {idx} test batch last gap {last_gap} != parquet {int(pq_val_gaps[idx])}"
+            )
+
+    # Also verify contiguous multi-user batching on the first sample_size users.
+    b_toks, b_rats, b_gaps = data.get_eval_batch(0, sample_size, split="test", max_len=max_len)
+    if not np.array_equal(b_toks[:, -1].numpy(), pq_val_toks[:sample_size]):
+        raise AssertionError("Contiguous test batch last tokens do not match parquet")
+    if not np.array_equal(b_rats[:, -1].numpy(), pq_val_rats[:sample_size]):
+        raise AssertionError("Contiguous test batch last ratings do not match parquet")
+    if not np.array_equal(b_gaps[:, -1].numpy(), pq_val_gaps[:sample_size]):
+        raise AssertionError("Contiguous test batch last gap buckets do not match parquet")
+    return sample_size
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
@@ -423,6 +491,13 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Build and save src/genre_map.json and src/token_genres.npy.",
     )
+    parser.add_argument(
+        "--verify-test-append",
+        action="store_true",
+        help="Verify appended validation rating and gap bucket in test batches.",
+    )
+    parser.add_argument("--sample-users", type=int, default=200)
+    parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
 
@@ -439,10 +514,25 @@ def main() -> None:
             f"{genre_map['num_items']:,} items."
         )
         print(f"Saved mapping to {args.genre_map_path}")
-        print(f"Saved token genre array {token_genres.shape} ({token_genres.dtype}) to {args.token_genres_path}")
+        print(
+            f"Saved token genre array {token_genres.shape} ({token_genres.dtype}) "
+            f"to {args.token_genres_path}"
+        )
+    elif args.verify_test_append:
+        checked = verify_test_validation_append(
+            args.data_dir,
+            num_sample_users=args.sample_users,
+            seed=args.seed,
+        )
+        print(
+            f"Test validation-append unit check passed for {checked} sampled users "
+            f"(seed={args.seed}) plus {checked} contiguous users."
+        )
     else:
         data = SequenceData.load(args.data_dir, max_users=128)
-        loader = build_train_loader(data, batch_size=64, max_len=DEFAULT_MAX_LEN, pin_memory=False)
+        loader = build_train_loader(
+            data, batch_size=64, max_len=DEFAULT_MAX_LEN, pin_memory=False
+        )
         batch = next(iter(loader))
         print(
             f"Loaded {data.num_users} users, {data.num_items:,} items. "

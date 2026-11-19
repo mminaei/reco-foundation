@@ -34,6 +34,8 @@ SEQUENCES_SCHEMA = pa.schema(
         ("train_ratings", pa.list_(pa.float32())),
         ("train_gap_buckets", pa.list_(pa.int8())),
         ("validation_token", pa.int32()),
+        ("validation_rating", pa.float32()),
+        ("validation_gap_bucket", pa.int8()),
         ("test_token", pa.int32()),
     ]
 )
@@ -219,6 +221,8 @@ def build_sequences_table(
                 offsets, pa.array(gap_buckets[is_train], type=pa.int8())
             ),
             pa.array(data.tokens[data.ends - 2], type=pa.int32()),
+            pa.array(data.ratings[data.ends - 2], type=pa.float32()),
+            pa.array(gap_buckets[data.ends - 2], type=pa.int8()),
             pa.array(data.tokens[data.ends - 1], type=pa.int32()),
         ],
         schema=SEQUENCES_SCHEMA,

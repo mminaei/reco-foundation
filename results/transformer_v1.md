@@ -1,0 +1,21 @@
+# Part 3 Transformer v1 Results
+
+Full-catalog ranking evaluation on MovieLens 25M (162,541 users, 59,047 item tokens, token 0 reserved for padding).
+All runs use the frozen evaluation module in `src/metrics.py` with history masking.
+
+- Date: 2026-11-20
+- PyTorch: `2.11.0+cu128`
+- GPU: `NVIDIA GeForce RTX 5080 Laptop GPU`
+- Baseline to beat (SASRec test NDCG@10): `0.069309`
+
+## Results Table
+
+| Mode | Seed | Key Settings | Params | Best Epoch | Val HR@10 | Val NDCG@10 | Val MRR@10 | Test HR@10 | Test NDCG@10 | Test MRR@10 | Runtime | Peak GPU Mem | Checkpoint Path |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| direct | 42 | dim=256, max_len=500, layers=7, heads=8, window=128, dropout=0.2, lr=0.001, batch_size=64, neg=256, epochs=30, patience=6, prec=bf16 | 20,777,216 | 30 | 0.278508 | 0.154907 | 0.117285 | 0.255923 | 0.143507 | 0.109328 | 7874.1s | 3348.6 MiB | `/home/mohsen/data/movielens/processed/checkpoints/transformer_v1_direct_seed42.pt` |
+| multiscale | 42 | dim=256, max_len=500, layers=7, heads=8, window=128, dropout=0.2, lr=0.001, batch_size=64, neg=256, stage1=5, stage2=25, patience=6, prec=bf16 | 20,777,216 | 28 | 0.277776 | 0.154247 | 0.116675 | 0.253739 | 0.142055 | 0.108119 | 8043.2s | 3348.1 MiB | `/home/mohsen/data/movielens/processed/checkpoints/transformer_v1_multiscale_seed42.pt` |
+
+## Comparison Against SASRec Baseline
+
+- The `direct` arm beat the SASRec baseline (test NDCG@10 0.143507 vs 0.069309, delta +0.074198).
+- The `multiscale` arm beat the SASRec baseline (test NDCG@10 0.142055 vs 0.069309, delta +0.072746).

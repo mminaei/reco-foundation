@@ -582,11 +582,13 @@ def run_genre_epoch(
     return total_loss / max(num_steps, 1), num_seqs / elapsed, num_steps
 
 
-def _parse_existing_results_table(results_path: Path) -> dict[str, dict[str, str]]:
-    """Parse existing arm rows from results/transformer_v1.md if present."""
+def _parse_existing_results_table(
+    results_path: Path,
+) -> dict[tuple[str, int], dict[str, str]]:
+    """Parse existing (mode, seed) rows from results/transformer_v1.md if present."""
     if not results_path.is_file():
         return {}
-    rows: dict[str, dict[str, str]] = {}
+    rows: dict[tuple[str, int], dict[str, str]] = {}
     for line in results_path.read_text(encoding="utf-8").splitlines():
         if not line.startswith("| "):
             continue
@@ -594,7 +596,8 @@ def _parse_existing_results_table(results_path: Path) -> dict[str, dict[str, str
         if len(parts) != 14 or parts[0] in ("Mode", "---"):
             continue
         mode = parts[0]
-        rows[mode] = {
+        seed = int(parts[1])
+        rows[(mode, seed)] = {
             "line": line,
             "test_ndcg10": parts[9],
         }
@@ -602,7 +605,7 @@ def _parse_existing_results_table(results_path: Path) -> dict[str, dict[str, str
 
 
 def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
-    """Create or update results/transformer_v1.md with one row per training arm."""
+    """Create or update results/transformer_v1.md with one row per (mode, seed)."""
     existing = _parse_existing_results_table(results_path)
     formatted_line = (
         f"| {row['mode']} | {row['seed']} | {row['key_settings']} | {row['trainable_params']:,} | "
@@ -610,7 +613,8 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
         f"{row['test_hr10']:.6f} | {row['test_ndcg10']:.6f} | {row['test_mrr10']:.6f} | "
         f"{row['runtime_s']:.1f}s | {row['peak_gpu_mb']:.1f} MiB | `{row['checkpoint_path']}` |"
     )
-    existing[row["mode"]] = {
+    key = (str(row["mode"]), int(row["seed"]))
+    existing[key] = {
         "line": formatted_line,
         "test_ndcg10": f"{row['test_ndcg10']:.6f}",
     }
@@ -618,10 +622,11 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
     gpu_name = (
         torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     )
-    ordered_modes = [m for m in ("direct", "multiscale") if m in existing]
-    for m in sorted(existing):
-        if m not in ordered_modes:
-            ordered_modes.append(m)
+    mode_rank = {"direct": 0, "multiscale": 1}
+    ordered_keys = sorted(
+        existing,
+        key=lambda item: (item[1], mode_rank.get(item[0], 2), item[0]),
+    )
 
     lines = [
         "# Part 3 Transformer v1 Results",
@@ -640,16 +645,16 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
         "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
 
-    for m in ordered_modes:
-        lines.append(existing[m]["line"])
+    for k in ordered_keys:
+        lines.append(existing[k]["line"])
 
     lines.extend(["", "## Comparison Against SASRec Baseline", ""])
-    for m in ordered_modes:
-        test_ndcg = float(existing[m]["test_ndcg10"])
+    for mode, seed in ordered_keys:
+        test_ndcg = float(existing[(mode, seed)]["test_ndcg10"])
         diff = test_ndcg - SASREC_TEST_NDCG10
         verdict = "beat" if test_ndcg > SASREC_TEST_NDCG10 else "did not beat"
         lines.append(
-            f"- The `{m}` arm {verdict} the SASRec baseline "
+            f"- The `{mode}` arm (seed {seed}) {verdict} the SASRec baseline "
             f"(test NDCG@10 {test_ndcg:.6f} vs {SASREC_TEST_NDCG10:.6f}, delta {diff:+.6f})."
         )
 

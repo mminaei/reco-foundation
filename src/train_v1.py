@@ -122,6 +122,16 @@ def parse_args() -> argparse.Namespace:
         help="Optional cap on optimizer steps per epoch for smoke testing.",
     )
     parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from the matching _last checkpoint file if present.",
+    )
+    parser.add_argument(
+        "--skip-test-eval",
+        action="store_true",
+        help="Skip final test-set evaluation (for smoke tests only).",
+    )
+    parser.add_argument(
         "--verify-reload",
         action="store_true",
         help="Re-run validation after reloading best checkpoint from disk to verify match.",
@@ -312,6 +322,96 @@ def evaluate_val_genre_accuracy(
         targets = token_genres_gpu[val_toks]
         correct += int((preds == targets).sum().item())
     return correct / n
+
+
+def get_last_checkpoint_path(checkpoint_path: Path) -> Path:
+    """Return the _last checkpoint path next to checkpoint_path."""
+    return checkpoint_path.with_name(
+        f"{checkpoint_path.stem}_last{checkpoint_path.suffix}"
+    )
+
+
+def capture_rng_states() -> dict[str, Any]:
+    """Capture Python, NumPy, and PyTorch (CPU and CUDA) random states."""
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": (
+            torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        ),
+    }
+
+
+def restore_rng_states(states: dict[str, Any]) -> None:
+    """Restore Python, NumPy, and PyTorch (CPU and CUDA) random states."""
+    if states.get("python") is not None:
+        random.setstate(states["python"])
+    if states.get("numpy") is not None:
+        np.random.set_state(states["numpy"])
+    if states.get("torch_cpu") is not None:
+        cpu_state = states["torch_cpu"]
+        if isinstance(cpu_state, torch.Tensor):
+            cpu_state = cpu_state.to(device="cpu", dtype=torch.uint8)
+        torch.set_rng_state(cpu_state)
+    if torch.cuda.is_available() and states.get("torch_cuda") is not None:
+        cuda_states = [
+            s.to(device="cpu", dtype=torch.uint8) if isinstance(s, torch.Tensor) else s
+            for s in states["torch_cuda"]
+        ]
+        torch.cuda.set_rng_state_all(cuda_states)
+
+
+def save_last_checkpoint(
+    last_checkpoint_path: Path,
+    model: RecoFoundationTransformerV1,
+    optimizer: torch.optim.Optimizer,
+    *,
+    mode: str,
+    seed: int,
+    stage: str,
+    stage_epoch: int,
+    global_epoch: int,
+    best_epoch: int,
+    best_val_metrics: dict[str, float] | None,
+    epochs_no_improve: int,
+    early_stopped: bool,
+    overall_peak_mb: float,
+    elapsed_runtime_s: float,
+    trainable_params: int,
+    genre_head: nn.Linear | None = None,
+) -> None:
+    """Atomically save full resumable training state after an epoch."""
+    last_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "model_config": model.config_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "genre_head_state_dict": (
+            genre_head.state_dict() if genre_head is not None else None
+        ),
+        "mode": mode,
+        "seed": seed,
+        "stage": stage,
+        "stage_epoch": stage_epoch,
+        "global_epoch": global_epoch,
+        "best_epoch": best_epoch,
+        "best_val_metrics": best_val_metrics,
+        "epochs_no_improve": epochs_no_improve,
+        "early_stopped": early_stopped,
+        "overall_peak_mb": overall_peak_mb,
+        "elapsed_runtime_s": elapsed_runtime_s,
+        "trainable_params": trainable_params,
+        "rng_states": capture_rng_states(),
+    }
+    tmp_path = last_checkpoint_path.with_suffix(last_checkpoint_path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, last_checkpoint_path)
+
+
+def load_last_checkpoint(last_checkpoint_path: Path) -> dict[str, Any]:
+    """Load a resumable _last checkpoint onto CPU so RNG ByteTensors stay on CPU."""
+    return torch.load(last_checkpoint_path, map_location="cpu", weights_only=False)
 
 
 def save_checkpoint(
@@ -598,9 +698,14 @@ def main() -> None:
         else f"transformer_v1_{args.mode}_seed{args.seed}.pt"
     )
     checkpoint_path = args.checkpoint_dir / ckpt_filename
+    last_checkpoint_path = get_last_checkpoint_path(checkpoint_path)
 
     val_eval_inputs = data.get_eval_inputs("val", num_eval_users=num_eval_users)
-    test_eval_inputs = data.get_eval_inputs("test", num_eval_users=num_eval_users)
+    test_eval_inputs = (
+        None
+        if args.skip_test_eval
+        else data.get_eval_inputs("test", num_eval_users=num_eval_users)
+    )
 
     print(
         f"Mode={args.mode} | device={device} | precision={'bf16' if use_bf16 else 'fp32'} | "
@@ -615,119 +720,222 @@ def main() -> None:
         f"patience={args.patience}, seed={args.seed}",
         flush=True,
     )
-    print(f"Checkpoint path: {checkpoint_path}", flush=True)
+    print(f"Best checkpoint path: {checkpoint_path}", flush=True)
+    print(f"Last checkpoint path: {last_checkpoint_path}", flush=True)
 
     overall_peak_mb = 0.0
+    prior_elapsed_s = 0.0
     best_val_metrics: dict[str, float] | None = None
     best_epoch = 0
     epochs_no_improve = 0
     global_epoch = 0
 
-    if args.mode == "multiscale":
-        genre_map, token_genres_np = load_genre_mapping(
-            genre_map_path=args.genre_map_path,
-            token_genres_path=args.token_genres_path,
-            items_path=args.data_dir / "items.parquet",
-        )
-        num_genres = int(genre_map["num_genres"])
-        token_genres_gpu = torch.from_numpy(token_genres_np.astype(np.int64)).to(device)
+    resume_ckpt: dict[str, Any] | None = None
+    resumed_stage: str | None = None
+    resumed_stage_epoch = 0
+    resumed_early_stopped = False
 
-        genre_head = nn.Linear(args.embed_dim, num_genres).to(device)
-        nn.init.normal_(genre_head.weight, mean=0.0, std=0.02)
-        nn.init.zeros_(genre_head.bias)
-        stage1_params = sum(p.numel() for p in genre_head.parameters() if p.requires_grad)
-        print(
-            f"Stage 1 (genre prediction): epochs={args.stage1_epochs}, "
-            f"num_genres={num_genres}, temp_genre_head_params={stage1_params:,}",
-            flush=True,
-        )
-
-        stage1_optimizer = torch.optim.Adam(
-            list(model.parameters()) + list(genre_head.parameters()),
-            lr=args.lr,
-            fused=(device.type == "cuda"),
-        )
-        val_score_fn = make_item_score_fn(
-            model, data, split="val", max_len=args.max_len, device=device, use_bf16=use_bf16
-        )
-
-        for s1_epoch in range(1, args.stage1_epochs + 1):
-            global_epoch += 1
-            ep_t0 = time.perf_counter()
-            if device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(device)
-
-            avg_loss, seqs_per_sec, steps_run = run_genre_epoch(
-                model,
-                genre_head,
-                stage1_optimizer,
-                data,
-                token_genres_gpu,
-                batch_size=args.batch_size,
-                max_len=args.max_len,
-                seed=args.seed,
-                epoch_seed_offset=global_epoch,
-                device=device,
-                use_bf16=use_bf16,
-                max_steps=args.max_steps_per_epoch,
-            )
-
-            model.eval()
-            genre_head.eval()
-            val_genre_acc = evaluate_val_genre_accuracy(
-                model,
-                genre_head,
-                data,
-                token_genres_gpu,
-                max_len=args.max_len,
-                device=device,
-                use_bf16=use_bf16,
-                batch_size=args.eval_batch_size,
-                num_eval_users=num_eval_users,
-            )
-            val_metrics = evaluate_ranking(
-                val_score_fn,
-                val_eval_inputs["targets"],
-                val_eval_inputs["history_offsets"],
-                val_eval_inputs["history_tokens"],
-                batch_size=args.eval_batch_size,
-                k=10,
-            )
-
-            ep_peak_mb = peak_gpu_mb(device)
-            overall_peak_mb = max(overall_peak_mb, ep_peak_mb)
-            ep_time = time.perf_counter() - ep_t0
-
+    if args.resume:
+        if last_checkpoint_path.is_file():
+            resume_ckpt = load_last_checkpoint(last_checkpoint_path)
+            if resume_ckpt.get("mode") != args.mode:
+                raise ValueError(
+                    f"Resume checkpoint mode {resume_ckpt.get('mode')!r} "
+                    f"does not match --mode {args.mode!r}"
+                )
+            if int(resume_ckpt.get("seed", -1)) != args.seed:
+                raise ValueError(
+                    f"Resume checkpoint seed {resume_ckpt.get('seed')} "
+                    f"does not match --seed {args.seed}"
+                )
+            if resume_ckpt.get("model_config") != model.config_dict():
+                raise ValueError(
+                    f"Resume checkpoint model_config {resume_ckpt.get('model_config')} "
+                    f"does not match current model config {model.config_dict()}"
+                )
+            model.load_state_dict(resume_ckpt["model_state_dict"])
+            resumed_stage = str(resume_ckpt["stage"])
+            resumed_stage_epoch = int(resume_ckpt["stage_epoch"])
+            global_epoch = int(resume_ckpt["global_epoch"])
+            best_epoch = int(resume_ckpt["best_epoch"])
+            best_val_metrics = resume_ckpt["best_val_metrics"]
+            epochs_no_improve = int(resume_ckpt["epochs_no_improve"])
+            resumed_early_stopped = bool(resume_ckpt.get("early_stopped", False))
+            overall_peak_mb = float(resume_ckpt.get("overall_peak_mb", 0.0))
+            prior_elapsed_s = float(resume_ckpt.get("elapsed_runtime_s", 0.0))
             print(
-                f"Stage 1 Epoch {s1_epoch:2d}/{args.stage1_epochs} (steps={steps_run}) | "
-                f"genre_loss={avg_loss:.4f} | val_genre_acc={val_genre_acc:.4f} | "
-                f"val HR@10={val_metrics['hr@10']:.5f} NDCG@10={val_metrics['ndcg@10']:.5f} "
-                f"MRR@10={val_metrics['mrr@10']:.5f} | {seqs_per_sec:.1f} seq/s | "
-                f"peak_gpu={ep_peak_mb:.1f} MiB | {ep_time:.1f}s",
+                f"Resumed from {last_checkpoint_path}: stage={resumed_stage}, "
+                f"completed epoch={resumed_stage_epoch} (global={global_epoch}), "
+                f"best_epoch={best_epoch}, patience={epochs_no_improve}/{args.patience}.",
+                flush=True,
+            )
+        else:
+            print(
+                f"No resume file found at {last_checkpoint_path}; starting fresh.",
                 flush=True,
             )
 
-        # Remove the temporary genre head before Stage 2; shared trunk keeps its Stage 1 weights.
-        del genre_head
-        del stage1_optimizer
-        if args.stage2_epochs == 0:
-            best_val_metrics = val_metrics
-            best_epoch = global_epoch
-            save_checkpoint(
-                checkpoint_path,
-                model,
-                mode=args.mode,
-                seed=args.seed,
-                best_epoch=best_epoch,
-                best_val_metrics=best_val_metrics,
-                trainable_params=trainable_params,
+    if args.mode == "multiscale":
+        if resumed_stage == "stage2":
+            stage1_start_epoch = args.stage1_epochs + 1
+        elif resumed_stage == "stage1":
+            stage1_start_epoch = resumed_stage_epoch + 1
+        else:
+            stage1_start_epoch = 1
+
+        if stage1_start_epoch <= args.stage1_epochs:
+            genre_map, token_genres_np = load_genre_mapping(
+                genre_map_path=args.genre_map_path,
+                token_genres_path=args.token_genres_path,
+                items_path=args.data_dir / "items.parquet",
+            )
+            num_genres = int(genre_map["num_genres"])
+            token_genres_gpu = torch.from_numpy(token_genres_np.astype(np.int64)).to(
+                device
             )
 
+            genre_head = nn.Linear(args.embed_dim, num_genres).to(device)
+            nn.init.normal_(genre_head.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(genre_head.bias)
+            stage1_params = sum(
+                p.numel() for p in genre_head.parameters() if p.requires_grad
+            )
+            print(
+                f"Stage 1 (genre prediction): epochs={stage1_start_epoch}..{args.stage1_epochs}, "
+                f"num_genres={num_genres}, temp_genre_head_params={stage1_params:,}",
+                flush=True,
+            )
+
+            stage1_optimizer = torch.optim.Adam(
+                list(model.parameters()) + list(genre_head.parameters()),
+                lr=args.lr,
+                fused=(device.type == "cuda"),
+            )
+            if resume_ckpt is not None and resumed_stage == "stage1":
+                if resume_ckpt.get("genre_head_state_dict") is None:
+                    raise ValueError(
+                        "Stage 1 resume checkpoint is missing genre_head_state_dict"
+                    )
+                genre_head.load_state_dict(resume_ckpt["genre_head_state_dict"])
+                stage1_optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+                restore_rng_states(resume_ckpt["rng_states"])
+
+            val_score_fn = make_item_score_fn(
+                model,
+                data,
+                split="val",
+                max_len=args.max_len,
+                device=device,
+                use_bf16=use_bf16,
+            )
+
+            val_metrics: dict[str, float] | None = None
+            for s1_epoch in range(stage1_start_epoch, args.stage1_epochs + 1):
+                global_epoch += 1
+                ep_t0 = time.perf_counter()
+                if device.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(device)
+
+                avg_loss, seqs_per_sec, steps_run = run_genre_epoch(
+                    model,
+                    genre_head,
+                    stage1_optimizer,
+                    data,
+                    token_genres_gpu,
+                    batch_size=args.batch_size,
+                    max_len=args.max_len,
+                    seed=args.seed,
+                    epoch_seed_offset=global_epoch,
+                    device=device,
+                    use_bf16=use_bf16,
+                    max_steps=args.max_steps_per_epoch,
+                )
+
+                model.eval()
+                genre_head.eval()
+                val_genre_acc = evaluate_val_genre_accuracy(
+                    model,
+                    genre_head,
+                    data,
+                    token_genres_gpu,
+                    max_len=args.max_len,
+                    device=device,
+                    use_bf16=use_bf16,
+                    batch_size=args.eval_batch_size,
+                    num_eval_users=num_eval_users,
+                )
+                val_metrics = evaluate_ranking(
+                    val_score_fn,
+                    val_eval_inputs["targets"],
+                    val_eval_inputs["history_offsets"],
+                    val_eval_inputs["history_tokens"],
+                    batch_size=args.eval_batch_size,
+                    k=10,
+                )
+
+                ep_peak_mb = peak_gpu_mb(device)
+                overall_peak_mb = max(overall_peak_mb, ep_peak_mb)
+                ep_time = time.perf_counter() - ep_t0
+
+                save_last_checkpoint(
+                    last_checkpoint_path,
+                    model,
+                    stage1_optimizer,
+                    mode=args.mode,
+                    seed=args.seed,
+                    stage="stage1",
+                    stage_epoch=s1_epoch,
+                    global_epoch=global_epoch,
+                    best_epoch=best_epoch,
+                    best_val_metrics=best_val_metrics,
+                    epochs_no_improve=epochs_no_improve,
+                    early_stopped=False,
+                    overall_peak_mb=overall_peak_mb,
+                    elapsed_runtime_s=prior_elapsed_s + (time.perf_counter() - t_start),
+                    trainable_params=trainable_params,
+                    genre_head=genre_head,
+                )
+
+                print(
+                    f"Stage 1 Epoch {s1_epoch:2d}/{args.stage1_epochs} (steps={steps_run}) | "
+                    f"genre_loss={avg_loss:.4f} | val_genre_acc={val_genre_acc:.4f} | "
+                    f"val HR@10={val_metrics['hr@10']:.5f} NDCG@10={val_metrics['ndcg@10']:.5f} "
+                    f"MRR@10={val_metrics['mrr@10']:.5f} | {seqs_per_sec:.1f} seq/s | "
+                    f"peak_gpu={ep_peak_mb:.1f} MiB | {ep_time:.1f}s",
+                    flush=True,
+                )
+
+            # Remove the temporary genre head before Stage 2; shared trunk keeps its Stage 1 weights.
+            del genre_head
+            del stage1_optimizer
+            if args.stage2_epochs == 0 and val_metrics is not None:
+                best_val_metrics = val_metrics
+                best_epoch = global_epoch
+                save_checkpoint(
+                    checkpoint_path,
+                    model,
+                    mode=args.mode,
+                    seed=args.seed,
+                    best_epoch=best_epoch,
+                    best_val_metrics=best_val_metrics,
+                    trainable_params=trainable_params,
+                )
+        elif resume_ckpt is not None and resumed_stage == "stage1":
+            # Stage 1 had already completed; restore RNG state before starting Stage 2 fresh.
+            restore_rng_states(resume_ckpt["rng_states"])
+
     item_epochs = args.epochs if args.mode == "direct" else args.stage2_epochs
-    if item_epochs > 0:
-        stage_label = "Direct" if args.mode == "direct" else "Stage 2"
+    stage_key = "direct" if args.mode == "direct" else "stage2"
+    stage_label = "Direct" if args.mode == "direct" else "Stage 2"
+    if resumed_stage == stage_key:
+        item_start_epoch = resumed_stage_epoch + 1
+    else:
+        item_start_epoch = 1
+
+    if item_epochs > 0 and not resumed_early_stopped and item_start_epoch <= item_epochs:
         print(
-            f"{stage_label} (item prediction): epochs={item_epochs}, patience={args.patience}",
+            f"{stage_label} (item prediction): epochs={item_start_epoch}..{item_epochs}, "
+            f"patience={args.patience}",
             flush=True,
         )
         optimizer = torch.optim.Adam(
@@ -735,11 +943,15 @@ def main() -> None:
             lr=args.lr,
             fused=(device.type == "cuda"),
         )
+        if resume_ckpt is not None and resumed_stage == stage_key:
+            optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+            restore_rng_states(resume_ckpt["rng_states"])
+
         val_score_fn = make_item_score_fn(
             model, data, split="val", max_len=args.max_len, device=device, use_bf16=use_bf16
         )
 
-        for ep in range(1, item_epochs + 1):
+        for ep in range(item_start_epoch, item_epochs + 1):
             global_epoch += 1
             ep_t0 = time.perf_counter()
             if device.type == "cuda":
@@ -797,6 +1009,25 @@ def main() -> None:
                 epochs_no_improve += 1
                 marker = ""
 
+            early_stopped = epochs_no_improve >= args.patience
+            save_last_checkpoint(
+                last_checkpoint_path,
+                model,
+                optimizer,
+                mode=args.mode,
+                seed=args.seed,
+                stage=stage_key,
+                stage_epoch=ep,
+                global_epoch=global_epoch,
+                best_epoch=best_epoch,
+                best_val_metrics=best_val_metrics,
+                epochs_no_improve=epochs_no_improve,
+                early_stopped=early_stopped,
+                overall_peak_mb=overall_peak_mb,
+                elapsed_runtime_s=prior_elapsed_s + (time.perf_counter() - t_start),
+                trainable_params=trainable_params,
+            )
+
             print(
                 f"{stage_label} Epoch {ep:2d}/{item_epochs} (global={global_epoch:2d}, steps={steps_run}) | "
                 f"loss={avg_loss:.4f} | val HR@10={val_metrics['hr@10']:.5f} "
@@ -806,7 +1037,7 @@ def main() -> None:
                 flush=True,
             )
 
-            if epochs_no_improve >= args.patience:
+            if early_stopped:
                 print(
                     f"Early stopping at {stage_label} epoch {ep} "
                     f"(best global epoch {best_epoch}, patience {args.patience}).",
@@ -817,7 +1048,7 @@ def main() -> None:
     if best_val_metrics is None or not checkpoint_path.is_file():
         raise RuntimeError("Training finished without producing a checkpoint.")
 
-    # Reload best checkpoint from disk into a fresh model instance for test evaluation.
+    # Reload best checkpoint from disk into a fresh model instance for final evaluation.
     reloaded_model, ckpt = load_checkpoint(checkpoint_path, device)
     print(
         f"Reloaded best checkpoint from {checkpoint_path} "
@@ -854,27 +1085,31 @@ def main() -> None:
             flush=True,
         )
 
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(device)
-    test_score_fn = make_item_score_fn(
-        reloaded_model,
-        data,
-        split="test",
-        max_len=args.max_len,
-        device=device,
-        use_bf16=use_bf16,
-    )
-    test_metrics = evaluate_ranking(
-        test_score_fn,
-        test_eval_inputs["targets"],
-        test_eval_inputs["history_offsets"],
-        test_eval_inputs["history_tokens"],
-        extra_history_tokens=test_eval_inputs["extra_history_tokens"],
-        batch_size=args.eval_batch_size,
-        k=10,
-    )
-    overall_peak_mb = max(overall_peak_mb, peak_gpu_mb(device))
-    total_runtime = time.perf_counter() - t_start
+    test_metrics: dict[str, float] | None = None
+    if not args.skip_test_eval:
+        assert test_eval_inputs is not None
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        test_score_fn = make_item_score_fn(
+            reloaded_model,
+            data,
+            split="test",
+            max_len=args.max_len,
+            device=device,
+            use_bf16=use_bf16,
+        )
+        test_metrics = evaluate_ranking(
+            test_score_fn,
+            test_eval_inputs["targets"],
+            test_eval_inputs["history_offsets"],
+            test_eval_inputs["history_tokens"],
+            extra_history_tokens=test_eval_inputs["extra_history_tokens"],
+            batch_size=args.eval_batch_size,
+            k=10,
+        )
+        overall_peak_mb = max(overall_peak_mb, peak_gpu_mb(device))
+
+    total_runtime = prior_elapsed_s + (time.perf_counter() - t_start)
 
     is_full_run = (
         args.max_users is None
@@ -902,16 +1137,19 @@ def main() -> None:
         f"NDCG@10={best_val_metrics['ndcg@10']:.6f}, "
         f"MRR@10={best_val_metrics['mrr@10']:.6f}"
     )
-    print(
-        f"Test:             HR@10={test_metrics['hr@10']:.6f}, "
-        f"NDCG@10={test_metrics['ndcg@10']:.6f}, "
-        f"MRR@10={test_metrics['mrr@10']:.6f}"
-    )
+    if test_metrics is not None:
+        print(
+            f"Test:             HR@10={test_metrics['hr@10']:.6f}, "
+            f"NDCG@10={test_metrics['ndcg@10']:.6f}, "
+            f"MRR@10={test_metrics['mrr@10']:.6f}"
+        )
+    else:
+        print("Test:             skipped (--skip-test-eval)")
     print(f"Runtime:          {total_runtime:.1f}s")
     print(f"Peak GPU memory:  {overall_peak_mb:.1f} MiB ({overall_peak_mb / 1024.0:.2f} GiB)")
     print(f"Checkpoint:       {checkpoint_path}")
 
-    if is_full_run and not args.no_write_results:
+    if is_full_run and not args.no_write_results and test_metrics is not None:
         row = {
             "mode": args.mode,
             "seed": args.seed,

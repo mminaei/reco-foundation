@@ -41,6 +41,7 @@ from src.model import (  # noqa: E402
     DEFAULT_NUM_HEADS,
     DEFAULT_NUM_LAYERS,
     DEFAULT_WINDOW_SIZE,
+    NUM_GENRES,
     RecoFoundationTransformerV1,
 )
 
@@ -109,6 +110,11 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=DEFAULT_WINDOW_SIZE,
         help="Sliding attention window size (0 = full causal attention, default 128).",
+    )
+    parser.add_argument(
+        "--genre-profile",
+        action="store_true",
+        help="Add per-event cumulative genre background profile projection to event inputs.",
     )
     parser.add_argument("--dropout", type=float, default=DEFAULT_DROPOUT)
 
@@ -372,14 +378,23 @@ def make_item_score_fn(
 ):
     @torch.no_grad()
     def score_fn(start: int, end: int) -> torch.Tensor:
-        tokens, ratings, gap_buckets = data.get_eval_batch(
-            start, end, split=split, max_len=max_len
-        )
+        if model.use_genre_profile:
+            tokens, ratings, gap_buckets, genre_profiles = data.get_eval_batch(
+                start, end, split=split, max_len=max_len, include_genre_profiles=True
+            )
+            genre_profiles = genre_profiles.to(device, non_blocking=True)
+        else:
+            tokens, ratings, gap_buckets = data.get_eval_batch(
+                start, end, split=split, max_len=max_len
+            )
+            genre_profiles = None
         tokens = tokens.to(device, non_blocking=True)
         ratings = ratings.to(device, non_blocking=True)
         gap_buckets = gap_buckets.to(device, non_blocking=True)
         with autocast_ctx(device, use_bf16):
-            h_last = model.encode(tokens, ratings, gap_buckets)[:, -1, :]
+            h_last = model.encode(
+                tokens, ratings, gap_buckets, genre_profiles=genre_profiles
+            )[:, -1, :]
         return model.score_all_items(h_last)
 
     return score_fn
@@ -403,14 +418,23 @@ def evaluate_val_genre_accuracy(
     correct = 0
     for start in range(0, n, batch_size):
         end = min(start + batch_size, n)
-        tokens, ratings, gap_buckets = data.get_eval_batch(
-            start, end, split="val", max_len=max_len
-        )
+        if model.use_genre_profile:
+            tokens, ratings, gap_buckets, genre_profiles = data.get_eval_batch(
+                start, end, split="val", max_len=max_len, include_genre_profiles=True
+            )
+            genre_profiles = genre_profiles.to(device, non_blocking=True)
+        else:
+            tokens, ratings, gap_buckets = data.get_eval_batch(
+                start, end, split="val", max_len=max_len
+            )
+            genre_profiles = None
         tokens = tokens.to(device, non_blocking=True)
         ratings = ratings.to(device, non_blocking=True)
         gap_buckets = gap_buckets.to(device, non_blocking=True)
         with autocast_ctx(device, use_bf16):
-            h_last = model.encode(tokens, ratings, gap_buckets)[:, -1, :]
+            h_last = model.encode(
+                tokens, ratings, gap_buckets, genre_profiles=genre_profiles
+            )[:, -1, :]
         logits = genre_head(h_last.float())
         preds = logits.argmax(dim=-1)
         val_toks = torch.from_numpy(
@@ -477,6 +501,7 @@ def save_last_checkpoint(
     elapsed_runtime_s: float,
     trainable_params: int,
     full_softmax: bool = False,
+    genre_profile: bool = False,
     run_tag: str = "",
     genre_head: nn.Linear | None = None,
 ) -> None:
@@ -492,6 +517,7 @@ def save_last_checkpoint(
         "mode": mode,
         "seed": seed,
         "full_softmax": full_softmax,
+        "genre_profile": genre_profile,
         "run_tag": run_tag,
         "stage": stage,
         "stage_epoch": stage_epoch,
@@ -525,6 +551,7 @@ def save_checkpoint(
     best_val_metrics: dict[str, float],
     trainable_params: int,
     full_softmax: bool = False,
+    genre_profile: bool = False,
     run_tag: str = "",
 ) -> None:
     """Atomically save model weights and metadata to checkpoint_path."""
@@ -535,6 +562,7 @@ def save_checkpoint(
         "mode": mode,
         "seed": seed,
         "full_softmax": full_softmax,
+        "genre_profile": genre_profile,
         "run_tag": run_tag,
         "best_epoch": best_epoch,
         "best_val_metrics": best_val_metrics,
@@ -599,11 +627,18 @@ def run_item_epoch(
         ratings = batch["ratings"].to(device, non_blocking=True)
         gap_buckets = batch["gap_buckets"].to(device, non_blocking=True)
         targets = batch["targets"].to(device, non_blocking=True)
+        genre_profiles = (
+            batch["genre_profiles"].to(device, non_blocking=True)
+            if model.use_genre_profile
+            else None
+        )
 
         optimizer.zero_grad(set_to_none=True)
         if full_softmax:
             with autocast_ctx(device, use_bf16):
-                hidden = model.encode(tokens, ratings, gap_buckets)
+                hidden = model.encode(
+                    tokens, ratings, gap_buckets, genre_profiles=genre_profiles
+                )
             step_loss = full_softmax_loss_and_backward(
                 hidden,
                 targets,
@@ -623,7 +658,9 @@ def run_item_epoch(
                 data.max_search_steps,
             )
             with autocast_ctx(device, use_bf16):
-                hidden = model.encode(tokens, ratings, gap_buckets)
+                hidden = model.encode(
+                    tokens, ratings, gap_buckets, genre_profiles=genre_profiles
+                )
             loss = compute_sampled_softmax_loss(hidden, targets, neg_ids, model.item_emb)
             loss.backward()
             optimizer.step()
@@ -681,10 +718,17 @@ def run_genre_epoch(
         ratings = batch["ratings"].to(device, non_blocking=True)
         gap_buckets = batch["gap_buckets"].to(device, non_blocking=True)
         targets = batch["targets"].to(device, non_blocking=True)
+        genre_profiles = (
+            batch["genre_profiles"].to(device, non_blocking=True)
+            if model.use_genre_profile
+            else None
+        )
 
         optimizer.zero_grad(set_to_none=True)
         with autocast_ctx(device, use_bf16):
-            hidden = model.encode(tokens, ratings, gap_buckets)
+            hidden = model.encode(
+                tokens, ratings, gap_buckets, genre_profiles=genre_profiles
+            )
         loss = compute_genre_loss(hidden, targets, token_genres_gpu, genre_head)
         loss.backward()
         optimizer.step()
@@ -820,7 +864,12 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
 
     t_start = time.perf_counter()
-    data = SequenceData.load(args.data_dir, max_users=args.max_users)
+    data = SequenceData.load(
+        args.data_dir,
+        max_users=args.max_users,
+        include_genre_profiles=args.genre_profile,
+        genre_map_path=args.genre_map_path,
+    )
     num_eval_users = (
         data.num_users
         if args.eval_users is None
@@ -842,6 +891,8 @@ def main() -> None:
         num_heads=args.num_heads,
         window_size=args.window,
         dropout=args.dropout,
+        use_genre_profile=args.genre_profile,
+        num_genres=data.num_genres if args.genre_profile else NUM_GENRES,
     ).to(device)
     trainable_params = model.count_trainable_parameters()
 
@@ -865,6 +916,7 @@ def main() -> None:
     chunk_info = (
         f", chunk_size={args.softmax_chunk_size}" if args.full_softmax else ""
     )
+    genre_profile_str = "on" if args.genre_profile else "off"
     tag_info = f", tag={run_tag}" if run_tag else ""
     print(
         f"Mode={args.mode} | device={device} | precision={'bf16' if use_bf16 else 'fp32'} | "
@@ -874,9 +926,9 @@ def main() -> None:
     )
     print(
         f"Config: dim={args.embed_dim}, max_len={args.max_len}, layers={args.num_layers}, "
-        f"heads={args.num_heads}, window={args.window}, dropout={args.dropout}, "
-        f"lr={args.lr}, batch_size={args.batch_size}, loss={loss_str}{chunk_info}, "
-        f"patience={args.patience}, seed={args.seed}{tag_info}",
+        f"heads={args.num_heads}, window={args.window}, genre_profile={genre_profile_str}, "
+        f"dropout={args.dropout}, lr={args.lr}, batch_size={args.batch_size}, "
+        f"loss={loss_str}{chunk_info}, patience={args.patience}, seed={args.seed}{tag_info}",
         flush=True,
     )
     print(f"Best checkpoint path: {checkpoint_path}", flush=True)
@@ -911,6 +963,11 @@ def main() -> None:
                 raise ValueError(
                     f"Resume checkpoint full_softmax={resume_ckpt.get('full_softmax', False)} "
                     f"does not match --full-softmax={args.full_softmax}"
+                )
+            if bool(resume_ckpt.get("genre_profile", False)) != args.genre_profile:
+                raise ValueError(
+                    f"Resume checkpoint genre_profile={resume_ckpt.get('genre_profile', False)} "
+                    f"does not match --genre-profile={args.genre_profile}"
                 )
             if str(resume_ckpt.get("run_tag", "")) != run_tag:
                 raise ValueError(
@@ -1063,6 +1120,7 @@ def main() -> None:
                     elapsed_runtime_s=prior_elapsed_s + (time.perf_counter() - t_start),
                     trainable_params=trainable_params,
                     full_softmax=args.full_softmax,
+                    genre_profile=args.genre_profile,
                     run_tag=run_tag,
                     genre_head=genre_head,
                 )
@@ -1091,6 +1149,7 @@ def main() -> None:
                     best_val_metrics=best_val_metrics,
                     trainable_params=trainable_params,
                     full_softmax=args.full_softmax,
+                    genre_profile=args.genre_profile,
                     run_tag=run_tag,
                 )
         elif resume_ckpt is not None and resumed_stage == "stage1":
@@ -1179,6 +1238,7 @@ def main() -> None:
                     best_val_metrics=best_val_metrics,
                     trainable_params=trainable_params,
                     full_softmax=args.full_softmax,
+                    genre_profile=args.genre_profile,
                     run_tag=run_tag,
                 )
                 marker = " *best*"
@@ -1204,6 +1264,7 @@ def main() -> None:
                 elapsed_runtime_s=prior_elapsed_s + (time.perf_counter() - t_start),
                 trainable_params=trainable_params,
                 full_softmax=args.full_softmax,
+                genre_profile=args.genre_profile,
                 run_tag=run_tag,
             )
 
@@ -1305,6 +1366,7 @@ def main() -> None:
         f"layers={args.num_layers}",
         f"heads={args.num_heads}",
         f"window={args.window}",
+        f"genre_profile={genre_profile_str}",
         f"dropout={args.dropout}",
         f"lr={args.lr}",
         f"batch_size={args.batch_size}",

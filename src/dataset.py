@@ -96,6 +96,123 @@ def load_genre_mapping(
     return genre_map, token_genres
 
 
+def build_item_genre_vectors(
+    items_path: Path = DEFAULT_DATA_DIR / "items.parquet",
+    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
+    *,
+    dtype: np.dtype[Any] | type[np.floating[Any]] = np.float32,
+) -> np.ndarray:
+    """Build per-token uniform multi-genre probability vectors (num_items + 1, num_genres).
+
+    Row 0 (padding token) is the zero vector. Every real movie row is uniform over its
+    pipe-separated genres in items.parquet and sums to 1. "(no genres listed)" maps to
+    genre 0 alone.
+    """
+    with genre_map_path.open("r", encoding="utf-8") as f:
+        genre_map = json.load(f)
+    genre_to_id: dict[str, int] = genre_map["genre_to_id"]
+    num_genres = int(genre_map["num_genres"])
+    if num_genres < 1:
+        raise ValueError(f"num_genres must be positive, got {num_genres}")
+    if genre_to_id.get("(no genres listed)") != 0:
+        raise ValueError(
+            f"Expected '(no genres listed)' at genre ID 0 in {genre_map_path}, "
+            f"got {genre_to_id.get('(no genres listed)')!r}"
+        )
+
+    items = pd.read_parquet(items_path, columns=["token_id", "genres"])
+    token_ids = items["token_id"].to_numpy(dtype=np.int64)
+    num_items = len(items)
+    if num_items == 0:
+        raise ValueError(f"items.parquet is empty: {items_path}")
+    if not np.array_equal(token_ids, np.arange(1, num_items + 1, dtype=np.int64)):
+        raise ValueError("items.parquet token_id must be contiguous 1..num_items")
+    if items["genres"].isna().any():
+        raise ValueError("items.parquet contains null genres")
+
+    vectors = np.zeros((num_items + 1, num_genres), dtype=np.float64)
+    for tid, genres_str in zip(token_ids, items["genres"].astype(str)):
+        if genres_str == "(no genres listed)":
+            vectors[tid, 0] = 1.0
+            continue
+        parts = genres_str.split("|")
+        if not parts or any(not g for g in parts):
+            raise ValueError(f"Invalid empty genre for token_id={tid}: {genres_str!r}")
+        weight = 1.0 / len(parts)
+        for genre in parts:
+            if genre not in genre_to_id:
+                raise ValueError(f"Unknown genre {genre!r} for token_id={tid}")
+            vectors[tid, genre_to_id[genre]] += weight
+
+    return vectors.astype(dtype, copy=False)
+
+
+def compute_cumulative_genre_profiles(
+    train_offsets: np.ndarray,
+    train_tokens: np.ndarray,
+    item_genre_vectors: np.ndarray,
+    *,
+    val_tokens: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Compute causal per-event cumulative mean genre profiles aligned with CSR arrays.
+
+    For each user u and event index i (0 <= i < L), train_profiles[s + i] is the mean
+    of item_genre_vectors[train_tokens[s : s + i + 1]] accumulated in float64 per user
+    and stored as float32. When val_tokens is provided, also returns per-user final-position
+    test profiles (num_users, num_genres) in float32 equal to the cumulative mean over
+    each user's full training history plus val_tokens[u].
+    """
+    item_vecs_f64 = np.asarray(item_genre_vectors, dtype=np.float64)
+    if item_vecs_f64.ndim != 2 or item_vecs_f64.shape[1] < 1:
+        raise ValueError(
+            f"item_genre_vectors must be 2D with positive num_genres, got {item_vecs_f64.shape}"
+        )
+    if len(train_offsets) < 1:
+        raise ValueError("train_offsets must have at least 1 entry")
+    num_users = len(train_offsets) - 1
+    num_events = len(train_tokens)
+    num_genres = int(item_vecs_f64.shape[1])
+    if int(train_offsets[0]) != 0 or int(train_offsets[-1]) != num_events:
+        raise ValueError(
+            f"train_offsets bounds ({int(train_offsets[0])}, {int(train_offsets[-1])}) "
+            f"do not match len(train_tokens)={num_events}"
+        )
+    if val_tokens is not None and len(val_tokens) != num_users:
+        raise ValueError(
+            f"val_tokens length {len(val_tokens)} does not match num_users {num_users}"
+        )
+
+    train_profiles = np.empty((num_events, num_genres), dtype=np.float32)
+    test_last_profiles = (
+        np.empty((num_users, num_genres), dtype=np.float32)
+        if val_tokens is not None
+        else None
+    )
+
+    lengths = np.diff(train_offsets)
+    max_seq_len = int(lengths.max()) if len(lengths) > 0 else 0
+    counts = np.arange(1, max_seq_len + 1, dtype=np.float64)[:, None]
+
+    for u in range(num_users):
+        s = int(train_offsets[u])
+        e = int(train_offsets[u + 1])
+        seq_len = e - s
+        if seq_len > 0:
+            cs = np.cumsum(item_vecs_f64[train_tokens[s:e]], axis=0)
+            if test_last_profiles is not None:
+                assert val_tokens is not None
+                test_last_profiles[u] = (
+                    cs[-1] + item_vecs_f64[int(val_tokens[u])]
+                ) / float(seq_len + 1)
+            cs /= counts[:seq_len]
+            train_profiles[s:e] = cs
+        elif test_last_profiles is not None:
+            assert val_tokens is not None
+            test_last_profiles[u] = item_vecs_f64[int(val_tokens[u])]
+
+    return train_profiles, test_last_profiles
+
+
 def build_sorted_history(
     num_users: int,
     train_offsets: np.ndarray,
@@ -124,6 +241,8 @@ class SequenceData:
         val_gap_buckets: np.ndarray,
         test_tokens: np.ndarray,
         sorted_history_tokens: np.ndarray,
+        train_genre_profiles: np.ndarray | None = None,
+        test_last_genre_profiles: np.ndarray | None = None,
     ) -> None:
         self.num_users = num_users
         self.num_items = num_items
@@ -137,9 +256,38 @@ class SequenceData:
         self.test_tokens = test_tokens
         self.sorted_history_tokens = sorted_history_tokens
 
+        if train_genre_profiles is not None:
+            if (
+                train_genre_profiles.ndim != 2
+                or train_genre_profiles.shape[0] != len(train_tokens)
+                or train_genre_profiles.dtype != np.float32
+            ):
+                raise ValueError(
+                    "train_genre_profiles must be float32 of shape (len(train_tokens), num_genres), "
+                    f"got {train_genre_profiles.shape} ({train_genre_profiles.dtype})"
+                )
+            self.num_genres = int(train_genre_profiles.shape[1])
+            if test_last_genre_profiles is not None and (
+                test_last_genre_profiles.shape != (num_users, self.num_genres)
+                or test_last_genre_profiles.dtype != np.float32
+            ):
+                raise ValueError(
+                    "test_last_genre_profiles must be float32 of shape (num_users, num_genres), "
+                    f"got {test_last_genre_profiles.shape} ({test_last_genre_profiles.dtype})"
+                )
+        else:
+            self.num_genres = 0
+        self.train_genre_profiles = train_genre_profiles
+        self.test_last_genre_profiles = test_last_genre_profiles
+
         lengths = np.diff(train_offsets)
         self.max_hist_len = int(lengths.max()) if len(lengths) > 0 else 0
         self.max_search_steps = max(1, self.max_hist_len.bit_length())
+
+    @property
+    def has_genre_profiles(self) -> bool:
+        """Whether per-event cumulative genre profiles are loaded."""
+        return self.train_genre_profiles is not None
 
     @classmethod
     def load(
@@ -147,6 +295,8 @@ class SequenceData:
         data_dir: Path = DEFAULT_DATA_DIR,
         *,
         max_users: int | None = None,
+        include_genre_profiles: bool = False,
+        genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
     ) -> SequenceData:
         """Load items.parquet and sequences.parquet from data_dir."""
         items_table = pq.read_table(data_dir / "items.parquet", columns=["token_id"])
@@ -235,6 +385,24 @@ class SequenceData:
         sorted_history_tokens = build_sorted_history(
             num_users, train_offsets, train_tokens
         )
+
+        train_genre_profiles: np.ndarray | None = None
+        test_last_genre_profiles: np.ndarray | None = None
+        if include_genre_profiles:
+            item_genre_vectors = build_item_genre_vectors(
+                items_path=data_dir / "items.parquet",
+                genre_map_path=genre_map_path,
+                dtype=np.float64,
+            )
+            train_genre_profiles, test_last_genre_profiles = (
+                compute_cumulative_genre_profiles(
+                    train_offsets,
+                    train_tokens,
+                    item_genre_vectors,
+                    val_tokens=val_tokens,
+                )
+            )
+
         return cls(
             num_users=num_users,
             num_items=num_items,
@@ -247,6 +415,8 @@ class SequenceData:
             val_gap_buckets=val_gap_buckets,
             test_tokens=test_tokens,
             sorted_history_tokens=sorted_history_tokens,
+            train_genre_profiles=train_genre_profiles,
+            test_last_genre_profiles=test_last_genre_profiles,
         )
 
     def get_train_batch(
@@ -267,6 +437,12 @@ class SequenceData:
         src_tokens = self.train_tokens
         src_ratings = self.train_ratings
         src_gaps = self.train_gap_buckets
+        src_profiles = self.train_genre_profiles
+        genre_profiles = (
+            np.zeros((bsz, max_len, self.num_genres), dtype=np.float32)
+            if src_profiles is not None
+            else None
+        )
 
         for row, u in enumerate(user_indices):
             s = int(offsets[u])
@@ -280,14 +456,20 @@ class SequenceData:
                 ratings[row, dst:] = src_ratings[start_pos : e - 1]
                 gap_buckets[row, dst:] = src_gaps[start_pos : e - 1]
                 targets[row, dst:] = src_tokens[start_pos + 1 : e]
+                if genre_profiles is not None:
+                    assert src_profiles is not None
+                    genre_profiles[row, dst:] = src_profiles[start_pos : e - 1]
 
-        return {
+        batch = {
             "user_ids": torch.from_numpy(user_indices),
             "tokens": torch.from_numpy(tokens),
             "ratings": torch.from_numpy(ratings),
             "gap_buckets": torch.from_numpy(gap_buckets),
             "targets": torch.from_numpy(targets),
         }
+        if genre_profiles is not None:
+            batch["genre_profiles"] = torch.from_numpy(genre_profiles)
+        return batch
 
     def get_eval_batch(
         self,
@@ -296,8 +478,12 @@ class SequenceData:
         *,
         split: str,
         max_len: int = DEFAULT_MAX_LEN,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Build left-padded (tokens, ratings, gap_buckets) tensors for users [start:end]."""
+        include_genre_profiles: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    ):
+        """Build left-padded evaluation tensors for users [start:end]."""
         if split not in ("val", "test"):
             raise ValueError(f"split must be 'val' or 'test', got {split!r}")
         bsz = end - start
@@ -314,6 +500,20 @@ class SequenceData:
         val_ratings = self.val_ratings
         val_gap_buckets = self.val_gap_buckets
 
+        genre_profiles: np.ndarray | None = None
+        src_profiles = self.train_genre_profiles
+        test_last_profiles = self.test_last_genre_profiles
+        if include_genre_profiles:
+            if src_profiles is None:
+                raise ValueError(
+                    "Genre profiles were not loaded on this SequenceData instance"
+                )
+            if split == "test" and test_last_profiles is None:
+                raise ValueError(
+                    "test_last_genre_profiles were not loaded on this SequenceData instance"
+                )
+            genre_profiles = np.zeros((bsz, max_len, self.num_genres), dtype=np.float32)
+
         if split == "val":
             for row, u in enumerate(range(start, end)):
                 s = int(offsets[u])
@@ -324,6 +524,9 @@ class SequenceData:
                     tokens[row, dst:] = src_tokens[e - take : e]
                     ratings[row, dst:] = src_ratings[e - take : e]
                     gap_buckets[row, dst:] = src_gaps[e - take : e]
+                    if genre_profiles is not None:
+                        assert src_profiles is not None
+                        genre_profiles[row, dst:] = src_profiles[e - take : e]
         else:
             for row, u in enumerate(range(start, end)):
                 s = int(offsets[u])
@@ -334,10 +537,25 @@ class SequenceData:
                     tokens[row, dst : max_len - 1] = src_tokens[e - hist_take : e]
                     ratings[row, dst : max_len - 1] = src_ratings[e - hist_take : e]
                     gap_buckets[row, dst : max_len - 1] = src_gaps[e - hist_take : e]
+                    if genre_profiles is not None:
+                        assert src_profiles is not None
+                        genre_profiles[row, dst : max_len - 1] = src_profiles[
+                            e - hist_take : e
+                        ]
                 tokens[row, max_len - 1] = val_tokens[u]
                 ratings[row, max_len - 1] = val_ratings[u]
                 gap_buckets[row, max_len - 1] = val_gap_buckets[u]
+                if genre_profiles is not None:
+                    assert test_last_profiles is not None
+                    genre_profiles[row, max_len - 1] = test_last_profiles[u]
 
+        if genre_profiles is not None:
+            return (
+                torch.from_numpy(tokens),
+                torch.from_numpy(ratings),
+                torch.from_numpy(gap_buckets),
+                torch.from_numpy(genre_profiles),
+            )
         return (
             torch.from_numpy(tokens),
             torch.from_numpy(ratings),
@@ -479,6 +697,146 @@ def verify_test_validation_append(
     return sample_size
 
 
+def verify_genre_profiles(
+    data_dir: Path = DEFAULT_DATA_DIR,
+    *,
+    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
+    num_sample_users: int = 3,
+    max_len: int = DEFAULT_MAX_LEN,
+    max_users: int | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Verify per-event genre profiles: independent spot check and truncation causality."""
+    if num_sample_users < 1:
+        raise ValueError(f"num_sample_users must be positive, got {num_sample_users}")
+
+    data = SequenceData.load(
+        data_dir,
+        max_users=max_users,
+        include_genre_profiles=True,
+        genre_map_path=genre_map_path,
+    )
+    assert data.train_genre_profiles is not None
+    assert data.test_last_genre_profiles is not None
+
+    with genre_map_path.open("r", encoding="utf-8") as f:
+        genre_map = json.load(f)
+    genre_to_id: dict[str, int] = genre_map["genre_to_id"]
+    num_genres = int(genre_map["num_genres"])
+
+    items_df = pd.read_parquet(data_dir / "items.parquet", columns=["token_id", "genres"])
+    tid_to_genres: dict[int, str] = dict(
+        zip(items_df["token_id"].to_numpy(dtype=np.int64), items_df["genres"].astype(str))
+    )
+
+    def independent_movie_vec(token_id: int) -> np.ndarray:
+        vec = np.zeros(num_genres, dtype=np.float64)
+        genres_str = tid_to_genres[int(token_id)]
+        if genres_str == "(no genres listed)":
+            vec[0] = 1.0
+        else:
+            parts = genres_str.split("|")
+            w = 1.0 / len(parts)
+            for g in parts:
+                vec[genre_to_id[g]] += w
+        return vec
+
+    rng = np.random.default_rng(seed)
+    sample_size = min(num_sample_users, data.num_users)
+    sampled_users = np.sort(rng.choice(data.num_users, size=sample_size, replace=False))
+
+    val_max_abs_diff = 0.0
+    test_max_abs_diff = 0.0
+    per_user_spot: list[dict[str, Any]] = []
+    for u_raw in sampled_users:
+        u = int(u_raw)
+        s = int(data.train_offsets[u])
+        e = int(data.train_offsets[u + 1])
+        hist_tokens = data.train_tokens[s:e]
+
+        indep_train = np.mean(
+            [independent_movie_vec(int(t)) for t in hist_tokens], axis=0
+        )
+        stored_final = data.train_genre_profiles[e - 1].astype(np.float64)
+        diff_stored = float(np.max(np.abs(stored_final - indep_train)))
+
+        _, _, _, val_prof = data.get_eval_batch(
+            u, u + 1, split="val", max_len=max_len, include_genre_profiles=True
+        )
+        val_last = val_prof[0, -1].numpy().astype(np.float64)
+        diff_val = float(np.max(np.abs(val_last - indep_train)))
+
+        indep_test = np.mean(
+            [independent_movie_vec(int(t)) for t in hist_tokens]
+            + [independent_movie_vec(int(data.val_tokens[u]))],
+            axis=0,
+        )
+        _, _, _, test_prof = data.get_eval_batch(
+            u, u + 1, split="test", max_len=max_len, include_genre_profiles=True
+        )
+        test_last = test_prof[0, -1].numpy().astype(np.float64)
+        diff_test = float(np.max(np.abs(test_last - indep_test)))
+
+        val_max_abs_diff = max(val_max_abs_diff, diff_stored, diff_val)
+        test_max_abs_diff = max(test_max_abs_diff, diff_test)
+        if diff_stored >= 1e-6 or diff_val >= 1e-6 or diff_test >= 1e-6:
+            raise AssertionError(
+                f"Spot check failed for user {u}: stored={diff_stored:.3e}, "
+                f"val_eval={diff_val:.3e}, test_eval={diff_test:.3e}"
+            )
+        per_user_spot.append(
+            {
+                "user_idx": u,
+                "train_len": int(e - s),
+                "stored_diff": diff_stored,
+                "val_eval_diff": diff_val,
+                "test_eval_diff": diff_test,
+            }
+        )
+
+    # Causality check: truncate a sampled user's history at position k and verify
+    # stored profiles at positions 0..k are bitwise identical to the untruncated ones.
+    item_vecs = build_item_genre_vectors(
+        items_path=data_dir / "items.parquet",
+        genre_map_path=genre_map_path,
+        dtype=np.float64,
+    )
+    causality_user = int(sampled_users[0])
+    s = int(data.train_offsets[causality_user])
+    e = int(data.train_offsets[causality_user + 1])
+    seq_len = e - s
+    if seq_len < 3:
+        raise AssertionError(
+            f"Causality user {causality_user} sequence too short: {seq_len}"
+        )
+    k = seq_len // 2
+    full_user_profiles = data.train_genre_profiles[s:e]
+    trunc_tokens = data.train_tokens[s : s + k + 1]
+    trunc_offsets = np.array([0, k + 1], dtype=np.int64)
+    trunc_profiles, _ = compute_cumulative_genre_profiles(
+        trunc_offsets, trunc_tokens, item_vecs
+    )
+    causality_max_diff = float(
+        np.max(np.abs(trunc_profiles - full_user_profiles[: k + 1]))
+    )
+    if not np.array_equal(trunc_profiles, full_user_profiles[: k + 1]):
+        raise AssertionError(
+            f"Causality check failed for user {causality_user} at k={k}: "
+            f"max_diff={causality_max_diff:.3e}"
+        )
+
+    return {
+        "sampled_users": [int(u) for u in sampled_users],
+        "per_user_spot": per_user_spot,
+        "val_max_abs_diff": val_max_abs_diff,
+        "test_max_abs_diff": test_max_abs_diff,
+        "causality_user": causality_user,
+        "causality_seq_len": seq_len,
+        "causality_k": k,
+        "causality_max_diff": causality_max_diff,
+    }
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
@@ -495,6 +853,11 @@ def _parse_args() -> argparse.Namespace:
         "--verify-test-append",
         action="store_true",
         help="Verify appended validation rating and gap bucket in test batches.",
+    )
+    parser.add_argument(
+        "--verify-genre-profiles",
+        action="store_true",
+        help="Verify per-event cumulative genre profiles (spot check and causality).",
     )
     parser.add_argument("--sample-users", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
@@ -527,6 +890,30 @@ def main() -> None:
         print(
             f"Test validation-append unit check passed for {checked} sampled users "
             f"(seed={args.seed}) plus {checked} contiguous users."
+        )
+    elif args.verify_genre_profiles:
+        summary = verify_genre_profiles(
+            args.data_dir,
+            genre_map_path=args.genre_map_path,
+            num_sample_users=max(3, min(args.sample_users, 10)),
+            seed=args.seed,
+        )
+        print(
+            f"Genre profile spot check passed for users {summary['sampled_users']}: "
+            f"val_max_abs_diff={summary['val_max_abs_diff']:.3e}, "
+            f"test_max_abs_diff={summary['test_max_abs_diff']:.3e}."
+        )
+        for entry in summary["per_user_spot"]:
+            print(
+                f"  user={entry['user_idx']} (train_len={entry['train_len']}): "
+                f"stored_diff={entry['stored_diff']:.3e}, "
+                f"val_eval_diff={entry['val_eval_diff']:.3e}, "
+                f"test_eval_diff={entry['test_eval_diff']:.3e}"
+            )
+        print(
+            f"Genre profile causality check passed for user {summary['causality_user']} "
+            f"(len={summary['causality_seq_len']}, k={summary['causality_k']}): "
+            f"max_diff={summary['causality_max_diff']:.3e}."
         )
     else:
         data = SequenceData.load(args.data_dir, max_users=128)

@@ -20,6 +20,7 @@ import torch.nn.functional as F  # noqa: E402
 
 NUM_RATINGS = 10  # 0.5 to 5.0 in 0.5 steps; index 0 is padding (rating 0.0).
 NUM_GAP_BUCKETS = 5  # Bucket IDs 0..4 from src/tokenize.py.
+NUM_GENRES = 20  # Genre IDs 0..19 from src/genre_map.json.
 
 DEFAULT_EMBED_DIM = 256
 DEFAULT_MAX_LEN = 500
@@ -99,6 +100,8 @@ class RecoFoundationTransformerV1(nn.Module):
         num_heads: int = DEFAULT_NUM_HEADS,
         window_size: int = DEFAULT_WINDOW_SIZE,
         dropout: float = DEFAULT_DROPOUT,
+        use_genre_profile: bool = False,
+        num_genres: int = NUM_GENRES,
     ) -> None:
         super().__init__()
         if num_items < 1:
@@ -109,6 +112,8 @@ class RecoFoundationTransformerV1(nn.Module):
             raise ValueError(f"num_layers must be positive, got {num_layers}")
         if window_size < 0:
             raise ValueError(f"window_size must be non-negative, got {window_size}")
+        if use_genre_profile and num_genres < 1:
+            raise ValueError(f"num_genres must be positive, got {num_genres}")
 
         self.num_items = num_items
         self.embed_dim = embed_dim
@@ -117,11 +122,18 @@ class RecoFoundationTransformerV1(nn.Module):
         self.num_heads = num_heads
         self.window_size = window_size
         self.dropout = dropout
+        self.use_genre_profile = bool(use_genre_profile)
+        self.num_genres = int(num_genres)
 
         self.item_emb = nn.Embedding(num_items + 1, embed_dim, padding_idx=0)
         self.pos_emb = nn.Embedding(max_len, embed_dim)
         self.rating_emb = nn.Embedding(NUM_RATINGS + 1, embed_dim, padding_idx=0)
         self.gap_emb = nn.Embedding(NUM_GAP_BUCKETS, embed_dim)
+        self.profile_proj: nn.Linear | None = (
+            nn.Linear(self.num_genres, embed_dim, bias=False)
+            if self.use_genre_profile
+            else None
+        )
         self.emb_drop = nn.Dropout(dropout)
 
         self.blocks = nn.ModuleList(
@@ -186,6 +198,7 @@ class RecoFoundationTransformerV1(nn.Module):
         tokens: torch.Tensor,
         ratings: torch.Tensor,
         gap_buckets: torch.Tensor,
+        genre_profiles: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode left-padded sequences (B, T) -> hidden states (B, T, D)."""
         seq_len = tokens.shape[1]
@@ -206,6 +219,20 @@ class RecoFoundationTransformerV1(nn.Module):
             + self.rating_emb(rating_ids)
             + self.gap_emb(gap_ids)
         )
+        if self.profile_proj is not None:
+            if genre_profiles is None:
+                raise ValueError(
+                    "genre_profiles must be provided when use_genre_profile=True"
+                )
+            expected_shape = (tokens.shape[0], seq_len, self.num_genres)
+            if tuple(genre_profiles.shape) != expected_shape:
+                raise ValueError(
+                    f"Expected genre_profiles shape {expected_shape}, "
+                    f"got {tuple(genre_profiles.shape)}"
+                )
+            x = x + self.profile_proj(
+                genre_profiles.to(dtype=self.profile_proj.weight.dtype)
+            )
         x = self.emb_drop(x)
 
         non_pad = (~pad_mask).unsqueeze(-1).to(x.dtype)
@@ -227,11 +254,14 @@ class RecoFoundationTransformerV1(nn.Module):
         tokens: torch.Tensor,
         ratings: torch.Tensor,
         gap_buckets: torch.Tensor,
+        genre_profiles: torch.Tensor | None = None,
         *,
         return_all_logits: bool = True,
     ) -> torch.Tensor:
         """Encode inputs and optionally return full-catalog scores (B, T, num_items + 1)."""
-        hidden = self.encode(tokens, ratings, gap_buckets)
+        hidden = self.encode(
+            tokens, ratings, gap_buckets, genre_profiles=genre_profiles
+        )
         if return_all_logits:
             return self.score_all_items(hidden)
         return hidden
@@ -242,7 +272,7 @@ class RecoFoundationTransformerV1(nn.Module):
 
     def config_dict(self) -> dict[str, Any]:
         """Return constructor arguments needed to rebuild this model from a checkpoint."""
-        return {
+        cfg: dict[str, Any] = {
             "num_items": self.num_items,
             "embed_dim": self.embed_dim,
             "max_len": self.max_len,
@@ -251,6 +281,10 @@ class RecoFoundationTransformerV1(nn.Module):
             "window_size": self.window_size,
             "dropout": self.dropout,
         }
+        if self.use_genre_profile:
+            cfg["use_genre_profile"] = True
+            cfg["num_genres"] = self.num_genres
+        return cfg
 
 
 @torch.no_grad()
@@ -401,13 +435,171 @@ def run_attention_unit_checks() -> dict[str, float]:
     return results
 
 
+@torch.no_grad()
+def run_genre_profile_unit_checks() -> dict[str, float]:
+    """Run unit checks for genre profile projection, padding isolation, and causality."""
+    results: dict[str, float] = {}
+
+    pad_len = 220
+    real_len = 500 - pad_len
+    for win in (0, 128):
+        torch.manual_seed(7)
+        m = RecoFoundationTransformerV1(
+            num_items=64,
+            embed_dim=32,
+            max_len=500,
+            num_layers=2,
+            num_heads=4,
+            window_size=win,
+            dropout=0.0,
+            use_genre_profile=True,
+            num_genres=NUM_GENRES,
+        )
+        m.eval()
+
+        # Zero profile projects to exact zero because profile_proj has bias=False.
+        assert m.profile_proj is not None
+        zero_proj_max = float(
+            m.profile_proj(torch.zeros((1, 1, NUM_GENRES), dtype=torch.float32))
+            .abs()
+            .max()
+            .item()
+        )
+        if zero_proj_max != 0.0:
+            raise AssertionError(
+                f"profile_proj(0) is non-zero for window={win}: max={zero_proj_max}"
+            )
+        results[f"gp_zero_proj_w{win}"] = zero_proj_max
+
+        real_tokens = torch.randint(1, 65, (1, real_len), dtype=torch.long)
+        real_ratings = torch.full((1, real_len), 3.5, dtype=torch.float32)
+        real_gaps = torch.randint(0, NUM_GAP_BUCKETS, (1, real_len), dtype=torch.long)
+        raw_profiles = torch.rand((1, real_len, NUM_GENRES), dtype=torch.float32)
+        real_profiles = raw_profiles / raw_profiles.sum(dim=-1, keepdim=True)
+
+        padded_tokens = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.long), real_tokens], dim=1
+        )
+        padded_ratings_a = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.float32), real_ratings], dim=1
+        )
+        padded_gaps_a = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.long), real_gaps], dim=1
+        )
+        padded_profiles_a = torch.cat(
+            [torch.zeros((1, pad_len, NUM_GENRES), dtype=torch.float32), real_profiles],
+            dim=1,
+        )
+
+        # Perturb ratings, gap buckets, and genre profiles at all padded positions,
+        # and also perturb the pad token embedding (item_emb.weight[0]).
+        padded_ratings_b = torch.cat(
+            [torch.full((1, pad_len), 5.0, dtype=torch.float32), real_ratings], dim=1
+        )
+        padded_gaps_b = torch.cat(
+            [torch.full((1, pad_len), 4, dtype=torch.long), real_gaps], dim=1
+        )
+        rand_pad_prof = torch.rand((1, pad_len, NUM_GENRES), dtype=torch.float32)
+        rand_pad_prof = rand_pad_prof / rand_pad_prof.sum(dim=-1, keepdim=True)
+        padded_profiles_b = torch.cat([rand_pad_prof, real_profiles], dim=1)
+
+        out_a = m.encode(
+            padded_tokens, padded_ratings_a, padded_gaps_a, padded_profiles_a
+        )
+        out_b = m.encode(
+            padded_tokens, padded_ratings_b, padded_gaps_b, padded_profiles_b
+        )
+
+        saved_pad_emb = m.item_emb.weight[0].clone()
+        try:
+            m.item_emb.weight[0].fill_(3.25)
+            out_pad_tok_emb = m.encode(
+                padded_tokens, padded_ratings_b, padded_gaps_b, padded_profiles_b
+            )
+        finally:
+            m.item_emb.weight[0].copy_(saved_pad_emb)
+
+        out_unpadded = m.encode(real_tokens, real_ratings, real_gaps, real_profiles)
+
+        if not (
+            torch.isfinite(out_a).all()
+            and torch.isfinite(out_b).all()
+            and torch.isfinite(out_pad_tok_emb).all()
+        ):
+            raise AssertionError(
+                f"Non-finite outputs detected with genre_profile=True for window={win}"
+            )
+
+        pad_perturb_diff = float(
+            (out_a[0, pad_len:] - out_b[0, pad_len:]).abs().max().item()
+        )
+        pad_tok_emb_diff = float(
+            (out_a[0, pad_len:] - out_pad_tok_emb[0, pad_len:]).abs().max().item()
+        )
+        unpadded_diff = float(
+            (out_a[0, pad_len:] - out_unpadded[0]).abs().max().item()
+        )
+        if pad_perturb_diff != 0.0:
+            raise AssertionError(
+                f"Genre-profile padding perturbation leaked for window={win}: {pad_perturb_diff}"
+            )
+        if pad_tok_emb_diff != 0.0:
+            raise AssertionError(
+                f"Pad token embedding perturbation leaked for window={win}: {pad_tok_emb_diff}"
+            )
+        if unpadded_diff > 1e-5:
+            raise AssertionError(
+                f"Left-padded output diverged from unpadded for window={win}: {unpadded_diff}"
+            )
+
+        # Verify perturbing a non-padding profile changes that/later positions, not earlier ones.
+        probe_pos = pad_len + 20
+        profiles_mod = padded_profiles_a.clone()
+        profiles_mod[0, probe_pos] = torch.roll(profiles_mod[0, probe_pos], shifts=1)
+        out_mod = m.encode(
+            padded_tokens, padded_ratings_a, padded_gaps_a, profiles_mod
+        )
+        earlier_diff = float(
+            (out_mod[0, pad_len:probe_pos] - out_a[0, pad_len:probe_pos])
+            .abs()
+            .max()
+            .item()
+        )
+        at_probe_diff = float(
+            (out_mod[0, probe_pos] - out_a[0, probe_pos]).abs().max().item()
+        )
+        if earlier_diff != 0.0:
+            raise AssertionError(
+                f"Genre-profile causal leak before pos {probe_pos} for window={win}: {earlier_diff}"
+            )
+        if at_probe_diff <= 0.0:
+            raise AssertionError(
+                f"Perturbing non-padding profile had zero effect for window={win}"
+            )
+
+        results[f"gp_pad_perturb_diff_w{win}"] = pad_perturb_diff
+        results[f"gp_pad_tok_emb_diff_w{win}"] = pad_tok_emb_diff
+        results[f"gp_pad_vs_unpadded_diff_w{win}"] = unpadded_diff
+        results[f"gp_nonpad_effect_w{win}"] = at_probe_diff
+        results[f"gp_causal_leak_w{win}"] = earlier_diff
+
+    return results
+
+
 def main() -> None:
     num_items = 59_047
     for win in (128, 0):
         m = RecoFoundationTransformerV1(num_items=num_items, window_size=win)
         params = m.count_trainable_parameters()
         assert params == 20_777_216, f"Expected 20,777,216 params, got {params:,}"
-        print(f"window_size={win}: trainable_params={params:,}")
+        print(f"window_size={win}, genre_profile=off: trainable_params={params:,}")
+
+        m_gp = RecoFoundationTransformerV1(
+            num_items=num_items, window_size=win, use_genre_profile=True
+        )
+        params_gp = m_gp.count_trainable_parameters()
+        assert params_gp == 20_782_336, f"Expected 20,782,336 params, got {params_gp:,}"
+        print(f"window_size={win}, genre_profile=on:  trainable_params={params_gp:,}")
 
     m_win = RecoFoundationTransformerV1(num_items=num_items, window_size=128)
     mask_win = m_win.window_causal_allow
@@ -427,7 +619,10 @@ def main() -> None:
     check_results = run_attention_unit_checks()
     for name, val in check_results.items():
         print(f"check {name}={val:.6e}")
-    print("All attention window and padding isolation unit checks passed.")
+    gp_results = run_genre_profile_unit_checks()
+    for name, val in gp_results.items():
+        print(f"check {name}={val:.6e}")
+    print("All attention window, genre profile, and padding isolation unit checks passed.")
 
 
 if __name__ == "__main__":

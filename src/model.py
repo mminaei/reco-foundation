@@ -1,4 +1,4 @@
-"""RecoFoundation Transformer v1 with multi-signal events and sliding window attention."""
+"""RecoFoundation Transformer v1 with multi-signal events and configurable causal attention."""
 
 from __future__ import annotations
 
@@ -88,7 +88,7 @@ class SlidingWindowTransformerBlock(nn.Module):
 
 
 class RecoFoundationTransformerV1(nn.Module):
-    """Transformer v1 for next-item recommendation with ratings, time gaps, and sliding window attention."""
+    """Transformer v1 for next-item recommendation with ratings, time gaps, and configurable causal attention."""
 
     def __init__(
         self,
@@ -132,11 +132,15 @@ class RecoFoundationTransformerV1(nn.Module):
         )
         self.final_norm = nn.LayerNorm(embed_dim)
 
-        # Band-shaped causal mask: position i attends to j iff 0 <= i - j <= window_size
-        # (at most window_size positions immediately before i, plus i itself).
+        # Causal attention mask: position i attends to j iff 0 <= i - j, and
+        # i - j <= window_size only when window_size > 0. window_size == 0 selects
+        # full causal attention (no sliding window restriction).
         idx = torch.arange(max_len, dtype=torch.long)
         dist = idx.unsqueeze(1) - idx.unsqueeze(0)
-        window_causal_allow = (dist >= 0) & (dist <= window_size)
+        if window_size > 0:
+            window_causal_allow = (dist >= 0) & (dist <= window_size)
+        else:
+            window_causal_allow = dist >= 0
         self.register_buffer("window_causal_allow", window_causal_allow, persistent=False)
         self.register_buffer("positions", idx, persistent=False)
 
@@ -163,7 +167,7 @@ class RecoFoundationTransformerV1(nn.Module):
             nn.init.normal_(block.ffn[3].weight, mean=0.0, std=resid_std)
 
     def build_attention_mask(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Build boolean (B, 1, T, T) sliding-window causal + padding attention mask."""
+        """Build boolean (B, 1, T, T) causal (+ optional sliding-window) and padding attention mask."""
         seq_len = tokens.shape[1]
         if seq_len > self.max_len:
             raise ValueError(
@@ -249,22 +253,181 @@ class RecoFoundationTransformerV1(nn.Module):
         }
 
 
-def main() -> None:
-    num_items = 59_047
-    for n_layers in (6, 7):
-        m = RecoFoundationTransformerV1(num_items=num_items, num_layers=n_layers)
-        print(
-            f"num_layers={n_layers}: trainable_params={m.count_trainable_parameters():,}"
+@torch.no_grad()
+def run_attention_unit_checks() -> dict[str, float]:
+    """Run tiny-scale unit checks for full attention, sliding window=128, and padding isolation."""
+    results: dict[str, float] = {}
+
+    # (a) window=0: perturbing token at position 0 changes output at position 499,
+    # while causal isolation still holds (perturbing position 200 does not change 0..199).
+    torch.manual_seed(0)
+    m_full = RecoFoundationTransformerV1(
+        num_items=64,
+        embed_dim=32,
+        max_len=500,
+        num_layers=1,
+        num_heads=4,
+        window_size=0,
+        dropout=0.0,
+    )
+    m_full.eval()
+    tokens = torch.randint(1, 65, (1, 500), dtype=torch.long)
+    ratings = torch.full((1, 500), 4.0, dtype=torch.float32)
+    gaps = torch.randint(0, NUM_GAP_BUCKETS, (1, 500), dtype=torch.long)
+
+    out_base = m_full.encode(tokens, ratings, gaps)
+    tokens_p0 = tokens.clone()
+    tokens_p0[0, 0] = (tokens_p0[0, 0] % 64) + 1
+    out_p0 = m_full.encode(tokens_p0, ratings, gaps)
+    diff_pos499 = float((out_p0[0, 499] - out_base[0, 499]).abs().max().item())
+    if diff_pos499 <= 0.0:
+        raise AssertionError(
+            f"window=0 check failed: perturbing pos 0 did not change pos 499 (diff={diff_pos499})"
+        )
+    results["window0_pos0_to_pos499_diff"] = diff_pos499
+
+    tokens_p200 = tokens.clone()
+    tokens_p200[0, 200] = (tokens_p200[0, 200] % 64) + 1
+    out_p200_full = m_full.encode(tokens_p200, ratings, gaps)
+    causal_leak_full = float((out_p200_full[0, :200] - out_base[0, :200]).abs().max().item())
+    if causal_leak_full != 0.0:
+        raise AssertionError(
+            f"window=0 causal check failed: max diff at pos 0..199 is {causal_leak_full}"
+        )
+    results["window0_causal_leak"] = causal_leak_full
+
+    # (b) window=128: perturbing position 200 changes position 328 and not positions 329..499.
+    torch.manual_seed(0)
+    m_win = RecoFoundationTransformerV1(
+        num_items=64,
+        embed_dim=32,
+        max_len=500,
+        num_layers=1,
+        num_heads=4,
+        window_size=128,
+        dropout=0.0,
+    )
+    m_win.eval()
+    out_win_base = m_win.encode(tokens, ratings, gaps)
+    out_win_p200 = m_win.encode(tokens_p200, ratings, gaps)
+    diff_pos328 = float((out_win_p200[0, 328] - out_win_base[0, 328]).abs().max().item())
+    diff_pos329_499 = float(
+        (out_win_p200[0, 329:] - out_win_base[0, 329:]).abs().max().item()
+    )
+    if diff_pos328 <= 0.0:
+        raise AssertionError(
+            f"window=128 check failed: perturbing pos 200 did not change pos 328 (diff={diff_pos328})"
+        )
+    if diff_pos329_499 != 0.0:
+        raise AssertionError(
+            f"window=128 check failed: perturbing pos 200 changed pos 329..499 (max diff={diff_pos329_499})"
+        )
+    results["window128_pos200_to_pos328_diff"] = diff_pos328
+    results["window128_pos200_to_pos329_499_diff"] = diff_pos329_499
+
+    # (c) Padding isolation in both window=0 and window=128 (multi-layer check).
+    pad_len = 220
+    real_len = 500 - pad_len
+    for win in (0, 128):
+        torch.manual_seed(1)
+        m_pad = RecoFoundationTransformerV1(
+            num_items=64,
+            embed_dim=32,
+            max_len=500,
+            num_layers=2,
+            num_heads=4,
+            window_size=win,
+            dropout=0.0,
+        )
+        m_pad.eval()
+
+        real_tokens = torch.randint(1, 65, (1, real_len), dtype=torch.long)
+        real_ratings = torch.full((1, real_len), 3.5, dtype=torch.float32)
+        real_gaps = torch.randint(0, NUM_GAP_BUCKETS, (1, real_len), dtype=torch.long)
+
+        padded_tokens = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.long), real_tokens], dim=1
+        )
+        padded_ratings_a = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.float32), real_ratings], dim=1
+        )
+        padded_gaps_a = torch.cat(
+            [torch.zeros((1, pad_len), dtype=torch.long), real_gaps], dim=1
+        )
+        padded_ratings_b = torch.cat(
+            [torch.full((1, pad_len), 5.0, dtype=torch.float32), real_ratings], dim=1
+        )
+        padded_gaps_b = torch.cat(
+            [torch.full((1, pad_len), 4, dtype=torch.long), real_gaps], dim=1
         )
 
-    m = RecoFoundationTransformerV1(num_items=num_items)
-    mask = m.window_causal_allow
-    assert bool(mask[200, 200]) is True
-    assert bool(mask[200, 72]) is True
-    assert bool(mask[200, 71]) is False
-    assert bool(mask[200, 201]) is False
-    assert int(mask[200].sum().item()) == 129
-    print("Sliding window causal mask checks passed (window_size=128 -> 129 keys max).")
+        allow_mask = m_pad.build_attention_mask(padded_tokens)
+        if bool(allow_mask[0, 0, pad_len:, :pad_len].any().item()):
+            raise AssertionError(
+                f"Padding isolation mask check failed for window={win}: "
+                "non-padding query attends to padding key"
+            )
+        if not bool(allow_mask.any(dim=-1).all().item()):
+            raise AssertionError(
+                f"Padding mask has an all-False query row for window={win}"
+            )
+
+        out_a = m_pad.encode(padded_tokens, padded_ratings_a, padded_gaps_a)
+        out_b = m_pad.encode(padded_tokens, padded_ratings_b, padded_gaps_b)
+        out_unpadded = m_pad.encode(real_tokens, real_ratings, real_gaps)
+
+        if not torch.isfinite(out_a).all() or not torch.isfinite(out_b).all():
+            raise AssertionError(f"Non-finite outputs detected for window={win}")
+
+        pad_perturb_diff = float(
+            (out_a[0, pad_len:] - out_b[0, pad_len:]).abs().max().item()
+        )
+        unpadded_match_diff = float(
+            (out_a[0, pad_len:] - out_unpadded[0]).abs().max().item()
+        )
+        if pad_perturb_diff != 0.0:
+            raise AssertionError(
+                f"Padding perturbation leaked into non-padding outputs for window={win}: "
+                f"max diff={pad_perturb_diff}"
+            )
+        if unpadded_match_diff > 1e-5:
+            raise AssertionError(
+                f"Left-padded output diverged from unpadded sequence for window={win}: "
+                f"max diff={unpadded_match_diff}"
+            )
+        results[f"pad_perturb_diff_w{win}"] = pad_perturb_diff
+        results[f"pad_vs_unpadded_diff_w{win}"] = unpadded_match_diff
+
+    return results
+
+
+def main() -> None:
+    num_items = 59_047
+    for win in (128, 0):
+        m = RecoFoundationTransformerV1(num_items=num_items, window_size=win)
+        params = m.count_trainable_parameters()
+        assert params == 20_777_216, f"Expected 20,777,216 params, got {params:,}"
+        print(f"window_size={win}: trainable_params={params:,}")
+
+    m_win = RecoFoundationTransformerV1(num_items=num_items, window_size=128)
+    mask_win = m_win.window_causal_allow
+    assert bool(mask_win[200, 200]) is True
+    assert bool(mask_win[200, 72]) is True
+    assert bool(mask_win[200, 71]) is False
+    assert bool(mask_win[200, 201]) is False
+    assert int(mask_win[200].sum().item()) == 129
+
+    m_full = RecoFoundationTransformerV1(num_items=num_items, window_size=0)
+    mask_full = m_full.window_causal_allow
+    assert bool(mask_full[499, 0]) is True
+    assert bool(mask_full[499, 499]) is True
+    assert bool(mask_full[200, 201]) is False
+    assert int(mask_full[499].sum().item()) == 500
+
+    check_results = run_attention_unit_checks()
+    for name, val in check_results.items():
+        print(f"check {name}={val:.6e}")
+    print("All attention window and padding isolation unit checks passed.")
 
 
 if __name__ == "__main__":

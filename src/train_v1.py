@@ -7,6 +7,7 @@ import contextlib
 import datetime
 import os
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -44,8 +45,22 @@ from src.model import (  # noqa: E402
 )
 
 SASREC_TEST_NDCG10 = 0.069309
+DEFAULT_FULL_SOFTMAX_CHUNK_SIZE = 4096
+RUN_TAG_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 DEFAULT_CHECKPOINT_DIR = Path("~/data/movielens/processed/checkpoints").expanduser()
 DEFAULT_RESULTS_PATH = _repo_root / "results" / "transformer_v1.md"
+
+
+def validate_run_tag(raw_tag: str) -> str:
+    """Validate and normalize an optional --run-tag string."""
+    tag = raw_tag.strip()
+    if not tag:
+        return ""
+    if not RUN_TAG_PATTERN.fullmatch(tag) or ".." in tag:
+        raise ValueError(
+            f"Invalid --run-tag {raw_tag!r}: only [A-Za-z0-9._-] without '..' is allowed."
+        )
+    return tag
 
 
 def parse_args() -> argparse.Namespace:
@@ -65,6 +80,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional checkpoint filename override inside --checkpoint-dir.",
     )
+    parser.add_argument(
+        "--run-tag",
+        type=str,
+        default="",
+        help="Optional tag added to checkpoint filenames and results table keying.",
+    )
     parser.add_argument("--genre-map-path", type=Path, default=DEFAULT_GENRE_MAP_PATH)
     parser.add_argument(
         "--token-genres-path", type=Path, default=DEFAULT_TOKEN_GENRES_PATH
@@ -81,7 +102,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-len", type=int, default=DEFAULT_MAX_LEN)
     parser.add_argument("--num-layers", type=int, default=DEFAULT_NUM_LAYERS)
     parser.add_argument("--num-heads", type=int, default=DEFAULT_NUM_HEADS)
-    parser.add_argument("--window-size", type=int, default=DEFAULT_WINDOW_SIZE)
+    parser.add_argument(
+        "--window",
+        "--window-size",
+        dest="window",
+        type=int,
+        default=DEFAULT_WINDOW_SIZE,
+        help="Sliding attention window size (0 = full causal attention, default 128).",
+    )
     parser.add_argument("--dropout", type=float, default=DEFAULT_DROPOUT)
 
     # Training hyperparameters
@@ -89,6 +117,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--eval-batch-size", type=int, default=512)
     parser.add_argument("--num-negatives", type=int, default=256)
+    parser.add_argument(
+        "--full-softmax",
+        action="store_true",
+        help="Use exact full-catalog cross-entropy over tokens 1..N instead of sampled softmax.",
+    )
+    parser.add_argument(
+        "--softmax-chunk-size",
+        type=int,
+        default=DEFAULT_FULL_SOFTMAX_CHUNK_SIZE,
+        help="Chunk size (positions) for float32 full-softmax projection and loss.",
+    )
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--stage1-epochs", type=int, default=5)
     parser.add_argument("--stage2-epochs", type=int, default=25)
@@ -250,6 +289,64 @@ def compute_sampled_softmax_loss(
     return F.cross_entropy(logits, labels)
 
 
+def full_softmax_loss_and_backward(
+    hidden: torch.Tensor,
+    targets: torch.Tensor,
+    item_emb: nn.Embedding,
+    *,
+    chunk_size: int = DEFAULT_FULL_SOFTMAX_CHUNK_SIZE,
+) -> float:
+    """Compute exact full-catalog cross-entropy over tokens 1..N in chunks and run backward.
+
+    Candidates are tokens 1..num_items (padding row 0 is excluded), matching the
+    evaluation candidate set. Hidden states and tied item embeddings are projected
+    and scored in float32 per chunk, with chunked backward so only one
+    (chunk_size, num_items) logits tensor is live in GPU memory at a time.
+    Returns the mean cross-entropy over all non-padding target positions.
+    """
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}")
+    valid = targets != 0
+    h_valid = hidden[valid]  # (N_valid, D)
+    t_valid = targets[valid].long() - 1  # Tokens 1..num_items -> classes 0..num_items-1
+    num_positions = int(t_valid.numel())
+    if num_positions == 0:
+        return 0.0
+
+    loss_sum = torch.zeros((), device=hidden.device, dtype=torch.float64)
+    counted_positions = 0
+    grad_enabled = torch.is_grad_enabled()
+    h_grad = (
+        torch.empty(h_valid.shape, device=h_valid.device, dtype=torch.float32)
+        if grad_enabled
+        else None
+    )
+
+    for start in range(0, num_positions, chunk_size):
+        end = min(start + chunk_size, num_positions)
+        t_chunk = t_valid[start:end]
+        if grad_enabled:
+            h_chunk = h_valid[start:end].detach().float().requires_grad_(True)
+        else:
+            h_chunk = h_valid[start:end].float()
+        weight_items = item_emb.weight[1:].float()
+        logits = F.linear(h_chunk, weight_items)
+        chunk_loss_sum = F.cross_entropy(logits, t_chunk, reduction="sum")
+        loss_sum = loss_sum + chunk_loss_sum.detach().to(torch.float64)
+        counted_positions += end - start
+        if grad_enabled:
+            (chunk_loss_sum / num_positions).backward()
+            assert h_chunk.grad is not None and h_grad is not None
+            h_grad[start:end] = h_chunk.grad
+        del logits, chunk_loss_sum, h_chunk, weight_items
+
+    if grad_enabled:
+        assert h_grad is not None
+        h_valid.backward(h_grad.to(h_valid.dtype))
+
+    return float((loss_sum / counted_positions).item())
+
+
 def compute_genre_loss(
     hidden: torch.Tensor,
     targets: torch.Tensor,
@@ -379,6 +476,8 @@ def save_last_checkpoint(
     overall_peak_mb: float,
     elapsed_runtime_s: float,
     trainable_params: int,
+    full_softmax: bool = False,
+    run_tag: str = "",
     genre_head: nn.Linear | None = None,
 ) -> None:
     """Atomically save full resumable training state after an epoch."""
@@ -392,6 +491,8 @@ def save_last_checkpoint(
         ),
         "mode": mode,
         "seed": seed,
+        "full_softmax": full_softmax,
+        "run_tag": run_tag,
         "stage": stage,
         "stage_epoch": stage_epoch,
         "global_epoch": global_epoch,
@@ -423,6 +524,8 @@ def save_checkpoint(
     best_epoch: int,
     best_val_metrics: dict[str, float],
     trainable_params: int,
+    full_softmax: bool = False,
+    run_tag: str = "",
 ) -> None:
     """Atomically save model weights and metadata to checkpoint_path."""
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -431,6 +534,8 @@ def save_checkpoint(
         "model_config": model.config_dict(),
         "mode": mode,
         "seed": seed,
+        "full_softmax": full_softmax,
+        "run_tag": run_tag,
         "best_epoch": best_epoch,
         "best_val_metrics": best_val_metrics,
         "trainable_params": trainable_params,
@@ -456,19 +561,21 @@ def run_item_epoch(
     model: RecoFoundationTransformerV1,
     optimizer: torch.optim.Optimizer,
     data: SequenceData,
-    offsets_gpu: torch.Tensor,
-    sorted_tokens_gpu: torch.Tensor,
+    offsets_gpu: torch.Tensor | None,
+    sorted_tokens_gpu: torch.Tensor | None,
     *,
     batch_size: int,
     max_len: int,
     num_negatives: int,
+    full_softmax: bool,
+    full_softmax_chunk_size: int,
     seed: int,
     epoch_seed_offset: int,
     device: torch.device,
     use_bf16: bool,
     max_steps: int | None,
 ) -> tuple[float, float, int]:
-    """Run one training epoch of sampled-softmax item prediction."""
+    """Run one training epoch of item prediction (sampled softmax or exact full softmax)."""
     model.train()
     loader = build_train_loader(
         data,
@@ -488,29 +595,41 @@ def run_item_epoch(
     t0 = time.perf_counter()
 
     for batch in loader:
-        user_ids = batch["user_ids"].to(device, non_blocking=True)
         tokens = batch["tokens"].to(device, non_blocking=True)
         ratings = batch["ratings"].to(device, non_blocking=True)
         gap_buckets = batch["gap_buckets"].to(device, non_blocking=True)
         targets = batch["targets"].to(device, non_blocking=True)
 
-        neg_ids = sample_user_negatives_gpu(
-            user_ids,
-            num_negatives,
-            data.num_items,
-            offsets_gpu,
-            sorted_tokens_gpu,
-            data.max_search_steps,
-        )
-
         optimizer.zero_grad(set_to_none=True)
-        with autocast_ctx(device, use_bf16):
-            hidden = model.encode(tokens, ratings, gap_buckets)
-        loss = compute_sampled_softmax_loss(hidden, targets, neg_ids, model.item_emb)
-        loss.backward()
-        optimizer.step()
+        if full_softmax:
+            with autocast_ctx(device, use_bf16):
+                hidden = model.encode(tokens, ratings, gap_buckets)
+            step_loss = full_softmax_loss_and_backward(
+                hidden,
+                targets,
+                model.item_emb,
+                chunk_size=full_softmax_chunk_size,
+            )
+            optimizer.step()
+        else:
+            assert offsets_gpu is not None and sorted_tokens_gpu is not None
+            user_ids = batch["user_ids"].to(device, non_blocking=True)
+            neg_ids = sample_user_negatives_gpu(
+                user_ids,
+                num_negatives,
+                data.num_items,
+                offsets_gpu,
+                sorted_tokens_gpu,
+                data.max_search_steps,
+            )
+            with autocast_ctx(device, use_bf16):
+                hidden = model.encode(tokens, ratings, gap_buckets)
+            loss = compute_sampled_softmax_loss(hidden, targets, neg_ids, model.item_emb)
+            loss.backward()
+            optimizer.step()
+            step_loss = float(loss.detach().item())
 
-        total_loss += float(loss.detach().item())
+        total_loss += step_loss
         num_steps += 1
         num_seqs += int(tokens.shape[0])
 
@@ -582,13 +701,22 @@ def run_genre_epoch(
     return total_loss / max(num_steps, 1), num_seqs / elapsed, num_steps
 
 
+def _extract_tag_from_settings(settings_str: str) -> str:
+    """Extract optional run tag from a Key Settings cell, returning '' when absent."""
+    for token in settings_str.split(","):
+        part = token.strip()
+        if part.startswith("tag="):
+            return part[len("tag=") :].strip()
+    return ""
+
+
 def _parse_existing_results_table(
     results_path: Path,
-) -> dict[tuple[str, int], dict[str, str]]:
-    """Parse existing (mode, seed) rows from results/transformer_v1.md if present."""
+) -> dict[tuple[str, int, str], dict[str, str]]:
+    """Parse existing (mode, seed, tag) rows from results/transformer_v1.md if present."""
     if not results_path.is_file():
         return {}
-    rows: dict[tuple[str, int], dict[str, str]] = {}
+    rows: dict[tuple[str, int, str], dict[str, str]] = {}
     for line in results_path.read_text(encoding="utf-8").splitlines():
         if not line.startswith("| "):
             continue
@@ -597,7 +725,8 @@ def _parse_existing_results_table(
             continue
         mode = parts[0]
         seed = int(parts[1])
-        rows[(mode, seed)] = {
+        tag = _extract_tag_from_settings(parts[2])
+        rows[(mode, seed, tag)] = {
             "line": line,
             "test_ndcg10": parts[9],
         }
@@ -605,7 +734,7 @@ def _parse_existing_results_table(
 
 
 def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
-    """Create or update results/transformer_v1.md with one row per (mode, seed)."""
+    """Create or update results/transformer_v1.md with one row per (mode, seed, tag)."""
     existing = _parse_existing_results_table(results_path)
     formatted_line = (
         f"| {row['mode']} | {row['seed']} | {row['key_settings']} | {row['trainable_params']:,} | "
@@ -613,7 +742,8 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
         f"{row['test_hr10']:.6f} | {row['test_ndcg10']:.6f} | {row['test_mrr10']:.6f} | "
         f"{row['runtime_s']:.1f}s | {row['peak_gpu_mb']:.1f} MiB | `{row['checkpoint_path']}` |"
     )
-    key = (str(row["mode"]), int(row["seed"]))
+    tag = str(row.get("run_tag", "")).strip()
+    key = (str(row["mode"]), int(row["seed"]), tag)
     existing[key] = {
         "line": formatted_line,
         "test_ndcg10": f"{row['test_ndcg10']:.6f}",
@@ -625,7 +755,13 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
     mode_rank = {"direct": 0, "multiscale": 1}
     ordered_keys = sorted(
         existing,
-        key=lambda item: (item[1], mode_rank.get(item[0], 2), item[0]),
+        key=lambda item: (
+            item[1],
+            mode_rank.get(item[0], 2),
+            item[0],
+            item[2] != "",
+            item[2],
+        ),
     )
 
     lines = [
@@ -649,12 +785,13 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
         lines.append(existing[k]["line"])
 
     lines.extend(["", "## Comparison Against SASRec Baseline", ""])
-    for mode, seed in ordered_keys:
-        test_ndcg = float(existing[(mode, seed)]["test_ndcg10"])
+    for mode, seed, tag in ordered_keys:
+        test_ndcg = float(existing[(mode, seed, tag)]["test_ndcg10"])
         diff = test_ndcg - SASREC_TEST_NDCG10
         verdict = "beat" if test_ndcg > SASREC_TEST_NDCG10 else "did not beat"
+        run_label = f"seed {seed}, tag `{tag}`" if tag else f"seed {seed}"
         lines.append(
-            f"- The `{mode}` arm (seed {seed}) {verdict} the SASRec baseline "
+            f"- The `{mode}` arm ({run_label}) {verdict} the SASRec baseline "
             f"(test NDCG@10 {test_ndcg:.6f} vs {SASREC_TEST_NDCG10:.6f}, delta {diff:+.6f})."
         )
 
@@ -664,6 +801,13 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
 
 def main() -> None:
     args = parse_args()
+    run_tag = validate_run_tag(args.run_tag)
+    if args.window < 0:
+        raise ValueError(f"--window must be non-negative, got {args.window}")
+    if args.softmax_chunk_size < 1:
+        raise ValueError(
+            f"--softmax-chunk-size must be positive, got {args.softmax_chunk_size}"
+        )
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -683,8 +827,12 @@ def main() -> None:
         else min(args.eval_users, data.num_users)
     )
 
-    offsets_gpu = torch.from_numpy(data.train_offsets).to(device)
-    sorted_tokens_gpu = torch.from_numpy(data.sorted_history_tokens).to(device)
+    if args.full_softmax:
+        offsets_gpu = None
+        sorted_tokens_gpu = None
+    else:
+        offsets_gpu = torch.from_numpy(data.train_offsets).to(device)
+        sorted_tokens_gpu = torch.from_numpy(data.sorted_history_tokens).to(device)
 
     model = RecoFoundationTransformerV1(
         num_items=data.num_items,
@@ -692,16 +840,17 @@ def main() -> None:
         max_len=args.max_len,
         num_layers=args.num_layers,
         num_heads=args.num_heads,
-        window_size=args.window_size,
+        window_size=args.window,
         dropout=args.dropout,
     ).to(device)
     trainable_params = model.count_trainable_parameters()
 
-    ckpt_filename = (
-        args.checkpoint_name
-        if args.checkpoint_name is not None
-        else f"transformer_v1_{args.mode}_seed{args.seed}.pt"
-    )
+    if args.checkpoint_name is not None:
+        ckpt_filename = args.checkpoint_name
+    elif run_tag:
+        ckpt_filename = f"transformer_v1_{args.mode}_seed{args.seed}_{run_tag}.pt"
+    else:
+        ckpt_filename = f"transformer_v1_{args.mode}_seed{args.seed}.pt"
     checkpoint_path = args.checkpoint_dir / ckpt_filename
     last_checkpoint_path = get_last_checkpoint_path(checkpoint_path)
 
@@ -712,6 +861,11 @@ def main() -> None:
         else data.get_eval_inputs("test", num_eval_users=num_eval_users)
     )
 
+    loss_str = "full_softmax" if args.full_softmax else f"sampled{args.num_negatives}"
+    chunk_info = (
+        f", chunk_size={args.softmax_chunk_size}" if args.full_softmax else ""
+    )
+    tag_info = f", tag={run_tag}" if run_tag else ""
     print(
         f"Mode={args.mode} | device={device} | precision={'bf16' if use_bf16 else 'fp32'} | "
         f"users={data.num_users:,} (eval={num_eval_users:,}) | items={data.num_items:,} | "
@@ -720,9 +874,9 @@ def main() -> None:
     )
     print(
         f"Config: dim={args.embed_dim}, max_len={args.max_len}, layers={args.num_layers}, "
-        f"heads={args.num_heads}, window={args.window_size}, dropout={args.dropout}, "
-        f"lr={args.lr}, batch_size={args.batch_size}, neg={args.num_negatives}, "
-        f"patience={args.patience}, seed={args.seed}",
+        f"heads={args.num_heads}, window={args.window}, dropout={args.dropout}, "
+        f"lr={args.lr}, batch_size={args.batch_size}, loss={loss_str}{chunk_info}, "
+        f"patience={args.patience}, seed={args.seed}{tag_info}",
         flush=True,
     )
     print(f"Best checkpoint path: {checkpoint_path}", flush=True)
@@ -752,6 +906,16 @@ def main() -> None:
                 raise ValueError(
                     f"Resume checkpoint seed {resume_ckpt.get('seed')} "
                     f"does not match --seed {args.seed}"
+                )
+            if bool(resume_ckpt.get("full_softmax", False)) != args.full_softmax:
+                raise ValueError(
+                    f"Resume checkpoint full_softmax={resume_ckpt.get('full_softmax', False)} "
+                    f"does not match --full-softmax={args.full_softmax}"
+                )
+            if str(resume_ckpt.get("run_tag", "")) != run_tag:
+                raise ValueError(
+                    f"Resume checkpoint run_tag={resume_ckpt.get('run_tag', '')!r} "
+                    f"does not match --run-tag={run_tag!r}"
                 )
             if resume_ckpt.get("model_config") != model.config_dict():
                 raise ValueError(
@@ -898,6 +1062,8 @@ def main() -> None:
                     overall_peak_mb=overall_peak_mb,
                     elapsed_runtime_s=prior_elapsed_s + (time.perf_counter() - t_start),
                     trainable_params=trainable_params,
+                    full_softmax=args.full_softmax,
+                    run_tag=run_tag,
                     genre_head=genre_head,
                 )
 
@@ -924,6 +1090,8 @@ def main() -> None:
                     best_epoch=best_epoch,
                     best_val_metrics=best_val_metrics,
                     trainable_params=trainable_params,
+                    full_softmax=args.full_softmax,
+                    run_tag=run_tag,
                 )
         elif resume_ckpt is not None and resumed_stage == "stage1":
             # Stage 1 had already completed; restore RNG state before starting Stage 2 fresh.
@@ -971,6 +1139,8 @@ def main() -> None:
                 batch_size=args.batch_size,
                 max_len=args.max_len,
                 num_negatives=args.num_negatives,
+                full_softmax=args.full_softmax,
+                full_softmax_chunk_size=args.softmax_chunk_size,
                 seed=args.seed,
                 epoch_seed_offset=global_epoch,
                 device=device,
@@ -1008,6 +1178,8 @@ def main() -> None:
                     best_epoch=best_epoch,
                     best_val_metrics=best_val_metrics,
                     trainable_params=trainable_params,
+                    full_softmax=args.full_softmax,
+                    run_tag=run_tag,
                 )
                 marker = " *best*"
             else:
@@ -1031,6 +1203,8 @@ def main() -> None:
                 overall_peak_mb=overall_peak_mb,
                 elapsed_runtime_s=prior_elapsed_s + (time.perf_counter() - t_start),
                 trainable_params=trainable_params,
+                full_softmax=args.full_softmax,
+                run_tag=run_tag,
             )
 
             print(
@@ -1125,12 +1299,23 @@ def main() -> None:
         schedule_str = f"epochs={args.epochs}"
     else:
         schedule_str = f"stage1={args.stage1_epochs}, stage2={args.stage2_epochs}"
-    key_settings = (
-        f"dim={args.embed_dim}, max_len={args.max_len}, layers={args.num_layers}, "
-        f"heads={args.num_heads}, window={args.window_size}, dropout={args.dropout}, "
-        f"lr={args.lr}, batch_size={args.batch_size}, neg={args.num_negatives}, "
-        f"{schedule_str}, patience={args.patience}, prec={'bf16' if use_bf16 else 'fp32'}"
-    )
+    settings_parts = [
+        f"dim={args.embed_dim}",
+        f"max_len={args.max_len}",
+        f"layers={args.num_layers}",
+        f"heads={args.num_heads}",
+        f"window={args.window}",
+        f"dropout={args.dropout}",
+        f"lr={args.lr}",
+        f"batch_size={args.batch_size}",
+        f"loss={loss_str}",
+        schedule_str,
+        f"patience={args.patience}",
+        f"prec={'bf16' if use_bf16 else 'fp32'}",
+    ]
+    if run_tag:
+        settings_parts.append(f"tag={run_tag}")
+    key_settings = ", ".join(settings_parts)
 
     print(f"\n=== Transformer v1 ({args.mode}) Summary ===", flush=True)
     print(f"Date:             {datetime.date.today().isoformat()}")
@@ -1158,6 +1343,7 @@ def main() -> None:
         row = {
             "mode": args.mode,
             "seed": args.seed,
+            "run_tag": run_tag,
             "key_settings": key_settings,
             "trainable_params": trainable_params,
             "best_epoch": best_epoch,

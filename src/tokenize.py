@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import random
 import sys
 from pathlib import Path
@@ -50,6 +51,10 @@ class TokenizedRatings(NamedTuple):
     starts: np.ndarray
     ends: np.ndarray
     initial_interactions: int
+    rating_filtered_interactions: int = 0
+    duplicate_interactions: int = 0
+    short_users_dropped: int = 0
+    short_user_interactions_dropped: int = 0
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,6 +71,12 @@ def parse_args() -> argparse.Namespace:
         default=Path("~/data/movielens/processed").expanduser(),
         help="Directory for sequences.parquet and items.parquet.",
     )
+    parser.add_argument(
+        "--min-rating",
+        type=float,
+        default=None,
+        help="Drop ratings strictly below this threshold immediately after loading (default: no filtering).",
+    )
     parser.add_argument("--batch-users", type=int, default=10_000)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -79,17 +90,22 @@ def parse_args() -> argparse.Namespace:
         help=f"Drop users with fewer than {MIN_INTERACTIONS} interactions instead of raising.",
     )
     args = parser.parse_args()
+    args.input_dir = args.input_dir.expanduser()
+    args.output_dir = args.output_dir.expanduser()
     if args.batch_users < 1:
         parser.error("--batch-users must be positive")
+    if args.min_rating is not None and not math.isfinite(args.min_rating):
+        parser.error("--min-rating must be a finite number")
     return args
 
 
 def load_and_tokenize_ratings(
     ratings_path: Path,
     *,
+    min_rating: float | None = None,
     drop_short_users: bool = False,
 ) -> tuple[TokenizedRatings, np.ndarray]:
-    """Load ratings.csv, deduplicate (userId, movieId), and factorize movieIds into 1-based tokens."""
+    """Load ratings.csv, optionally filter by rating, deduplicate, and factorize movieIds."""
     ratings = pd.read_csv(
         ratings_path,
         usecols=["userId", "movieId", "rating", "timestamp"],
@@ -105,6 +121,17 @@ def load_and_tokenize_ratings(
     if not initial_interactions:
         raise ValueError(f"No ratings found in {ratings_path}")
 
+    rating_filtered_interactions = 0
+    if min_rating is not None:
+        ratings = ratings.loc[ratings["rating"] >= min_rating].reset_index(drop=True)
+        rating_filtered_interactions = initial_interactions - len(ratings)
+        if not len(ratings):
+            raise ValueError(
+                f"No ratings >= {min_rating} found in {ratings_path}"
+            )
+
+    after_rating_filter = len(ratings)
+
     # Single-pass stable lexsort preserves source order for equal (userId, timestamp).
     ratings = ratings.sort_values(
         ["userId", "timestamp"], kind="stable", ignore_index=True
@@ -112,23 +139,32 @@ def load_and_tokenize_ratings(
     ratings = ratings.drop_duplicates(
         ["userId", "movieId"], keep="last", ignore_index=True
     )
+    duplicate_interactions = after_rating_filter - len(ratings)
 
     user_ids = ratings["userId"].to_numpy()
     starts = np.r_[0, np.flatnonzero(user_ids[1:] != user_ids[:-1]) + 1]
     ends = np.r_[starts[1:], len(ratings)]
     sequence_lengths = ends - starts
 
+    short_users_dropped = 0
+    short_user_interactions_dropped = 0
     short_mask = sequence_lengths < MIN_INTERACTIONS
     if np.any(short_mask):
-        if not drop_short_users:
+        if not (drop_short_users or min_rating is not None):
             short_users = user_ids[starts[short_mask]][:10].tolist()
             raise ValueError(
                 f"Each user needs at least {MIN_INTERACTIONS} interactions for "
                 f"train/validation/test splitting; userId examples: {short_users}"
             )
+        short_users_dropped = int(short_mask.sum())
+        short_user_interactions_dropped = int(sequence_lengths[short_mask].sum())
         keep_user_mask = ~short_mask
         keep_row_mask = np.repeat(keep_user_mask, sequence_lengths)
         ratings = ratings.loc[keep_row_mask].reset_index(drop=True)
+        if not len(ratings):
+            raise ValueError(
+                f"No users have at least {MIN_INTERACTIONS} interactions after filtering"
+            )
         user_ids = ratings["userId"].to_numpy()
         starts = np.r_[0, np.flatnonzero(user_ids[1:] != user_ids[:-1]) + 1]
         ends = np.r_[starts[1:], len(ratings)]
@@ -145,6 +181,10 @@ def load_and_tokenize_ratings(
         starts=starts,
         ends=ends,
         initial_interactions=initial_interactions,
+        rating_filtered_interactions=rating_filtered_interactions,
+        duplicate_interactions=duplicate_interactions,
+        short_users_dropped=short_users_dropped,
+        short_user_interactions_dropped=short_user_interactions_dropped,
     )
     return tokenized, unique_movies.to_numpy(dtype=np.int32)
 
@@ -288,7 +328,9 @@ def main() -> None:
             raise FileNotFoundError(f"Required input file does not exist: {path}")
 
     data, unique_movies = load_and_tokenize_ratings(
-        ratings_path, drop_short_users=args.drop_short_users
+        ratings_path,
+        min_rating=args.min_rating,
+        drop_short_users=args.drop_short_users,
     )
     items = build_items_table(movies_path, unique_movies)
     gap_buckets = compute_gap_buckets(data.timestamps, data.starts)
@@ -318,10 +360,19 @@ def main() -> None:
     training_lengths = sequence_lengths - 2
     num_interactions = len(data.tokens)
 
-    print(f"Users: {len(data.starts):,} (MovieLens 25M expected: 162,541)")
+    if args.min_rating is None:
+        print(f"Users: {len(data.starts):,} (MovieLens 25M expected: 162,541)")
+    else:
+        print(f"Users: {len(data.starts):,} (min_rating={args.min_rating})")
+        print(
+            f"Raw interactions: {data.initial_interactions:,} "
+            f"(dropped {data.rating_filtered_interactions:,} with rating < {args.min_rating})"
+        )
     print(
-        f"Interactions after merge: {num_interactions:,} "
-        f"(removed {data.initial_interactions - num_interactions:,} repeated user/movie pairs)"
+        f"Interactions kept: {num_interactions:,} "
+        f"(removed {data.duplicate_interactions:,} repeated user/movie pairs, "
+        f"dropped {data.short_users_dropped:,} short users with "
+        f"{data.short_user_interactions_dropped:,} interactions)"
     )
     print(f"Vocabulary size: {len(items):,} (token 0 reserved for padding)")
     print(

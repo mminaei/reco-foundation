@@ -30,11 +30,13 @@ def parse_args() -> argparse.Namespace:
         "--data-dir",
         type=Path,
         default=Path("~/data/movielens/processed").expanduser(),
+        help="Directory containing items.parquet and sequences.parquet.",
     )
     parser.add_argument(
         "--save-embeddings",
         type=Path,
-        default=Path("~/data/movielens/processed/mf_item_embeddings.npy").expanduser(),
+        default=None,
+        help="Path to save best-checkpoint item embeddings (default: <data-dir>/mf_item_embeddings.npy).",
     )
     parser.add_argument("--embed-dim", type=int, default=64)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -43,7 +45,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-epochs", type=int, default=100)
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.data_dir = args.data_dir.expanduser()
+    if args.save_embeddings is None:
+        args.save_embeddings = args.data_dir / "mf_item_embeddings.npy"
+    else:
+        args.save_embeddings = args.save_embeddings.expanduser()
+    return args
 
 
 def set_seed(seed: int) -> None:

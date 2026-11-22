@@ -27,11 +27,13 @@ def parse_args() -> argparse.Namespace:
         "--data-dir",
         type=Path,
         default=Path("~/data/movielens/processed").expanduser(),
+        help="Directory containing sequences.parquet (and default mf_item_embeddings.npy).",
     )
     parser.add_argument(
         "--embeddings-path",
         type=Path,
-        default=Path("~/data/movielens/processed/mf_item_embeddings.npy").expanduser(),
+        default=None,
+        help="Path to MF item embeddings .npy file (default: <data-dir>/mf_item_embeddings.npy).",
     )
     parser.add_argument(
         "--decays",
@@ -41,7 +43,13 @@ def parse_args() -> argparse.Namespace:
         help="Recency decay factors to evaluate (most recent token has weight 1.0).",
     )
     parser.add_argument("--eval-batch-size", type=int, default=512)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.data_dir = args.data_dir.expanduser()
+    if args.embeddings_path is None:
+        args.embeddings_path = args.data_dir / "mf_item_embeddings.npy"
+    else:
+        args.embeddings_path = args.embeddings_path.expanduser()
+    return args
 
 
 def load_data(data_dir: Path):

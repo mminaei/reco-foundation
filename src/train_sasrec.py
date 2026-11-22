@@ -32,6 +32,7 @@ def parse_args() -> argparse.Namespace:
         "--data-dir",
         type=Path,
         default=Path("~/data/movielens/processed").expanduser(),
+        help="Directory containing items.parquet and sequences.parquet.",
     )
     parser.add_argument("--embed-dim", type=int, default=64)
     parser.add_argument("--max-len", type=int, default=200)
@@ -44,7 +45,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-epochs", type=int, default=60)
     parser.add_argument("--patience", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.data_dir = args.data_dir.expanduser()
+    return args
 
 
 def set_seed(seed: int) -> None:
@@ -394,6 +397,8 @@ def main() -> None:
                 pos = chunk_pos[start:end].long()
                 neg = chunk_neg[start:end].long()
                 valid = pos != 0
+                if not valid.any():
+                    continue
 
                 h = model.encode(inp)
                 h_valid = h[valid]

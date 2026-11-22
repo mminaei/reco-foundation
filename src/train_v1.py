@@ -48,8 +48,18 @@ from src.model import (  # noqa: E402
 SASREC_TEST_NDCG10 = 0.069309
 DEFAULT_FULL_SOFTMAX_CHUNK_SIZE = 4096
 RUN_TAG_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
-DEFAULT_CHECKPOINT_DIR = Path("~/data/movielens/processed/checkpoints").expanduser()
+DEFAULT_CHECKPOINT_DIR = DEFAULT_DATA_DIR / "checkpoints"
 DEFAULT_RESULTS_PATH = _repo_root / "results" / "transformer_v1.md"
+
+
+def normalize_data_dir(data_dir: Path) -> Path:
+    """Expand user home (~) and resolve data_dir to a canonical path."""
+    return Path(data_dir).expanduser().resolve()
+
+
+def is_default_data_dir(data_dir: Path) -> bool:
+    """Return True when data_dir resolves to the default Protocol A data directory."""
+    return normalize_data_dir(data_dir) == DEFAULT_DATA_DIR.resolve()
 
 
 def validate_run_tag(raw_tag: str) -> str:
@@ -64,7 +74,7 @@ def validate_run_tag(raw_tag: str) -> str:
     return tag
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
@@ -73,8 +83,18 @@ def parse_args() -> argparse.Namespace:
         choices=["direct", "multiscale"],
         help="Training arm: direct item prediction or two-stage multiscale.",
     )
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--checkpoint-dir", type=Path, default=DEFAULT_CHECKPOINT_DIR)
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help="Directory containing items.parquet and sequences.parquet (default: ~/data/movielens/processed).",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        default=None,
+        help="Directory for checkpoints (default: <data-dir>/checkpoints).",
+    )
     parser.add_argument(
         "--checkpoint-name",
         type=str,
@@ -87,15 +107,30 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Optional tag added to checkpoint filenames and results table keying.",
     )
-    parser.add_argument("--genre-map-path", type=Path, default=DEFAULT_GENRE_MAP_PATH)
     parser.add_argument(
-        "--token-genres-path", type=Path, default=DEFAULT_TOKEN_GENRES_PATH
+        "--genre-map-path",
+        type=Path,
+        default=None,
+        help="Optional path to genre_map.json (defaults to src/genre_map.json for default data-dir, otherwise derived from <data-dir>/items.parquet).",
     )
-    parser.add_argument("--results-path", type=Path, default=DEFAULT_RESULTS_PATH)
+    parser.add_argument(
+        "--token-genres-path",
+        type=Path,
+        default=None,
+        help="Optional path to token_genres.npy (defaults to src/token_genres.npy for default data-dir, otherwise derived from <data-dir>/items.parquet).",
+    )
+    parser.add_argument(
+        "--results-file",
+        "--results-path",
+        dest="results_file",
+        type=Path,
+        default=None,
+        help="Markdown results file to create or update (default: results/transformer_v1.md).",
+    )
     parser.add_argument(
         "--no-write-results",
         action="store_true",
-        help="Do not update results/transformer_v1.md after training.",
+        help="Do not create or update the results markdown file after training.",
     )
 
     # Model hyperparameters
@@ -181,7 +216,42 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Re-run validation after reloading best checkpoint from disk to verify match.",
     )
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+
+    args.data_dir = args.data_dir.expanduser()
+    default_data = is_default_data_dir(args.data_dir)
+    args.is_default_data_dir = default_data
+
+    if args.checkpoint_dir is None:
+        args.checkpoint_dir = args.data_dir / "checkpoints"
+    else:
+        args.checkpoint_dir = args.checkpoint_dir.expanduser()
+
+    if args.genre_map_path is None:
+        if default_data:
+            args.genre_map_path = DEFAULT_GENRE_MAP_PATH
+        else:
+            candidate = args.data_dir / "genre_map.json"
+            args.genre_map_path = candidate if candidate.is_file() else None
+    else:
+        args.genre_map_path = args.genre_map_path.expanduser()
+
+    if args.token_genres_path is None:
+        if default_data:
+            args.token_genres_path = DEFAULT_TOKEN_GENRES_PATH
+        else:
+            candidate = args.data_dir / "token_genres.npy"
+            args.token_genres_path = candidate if candidate.is_file() else None
+    else:
+        args.token_genres_path = args.token_genres_path.expanduser()
+
+    args.results_file_explicit = args.results_file is not None
+    if args.results_file is None:
+        args.results_file = DEFAULT_RESULTS_PATH
+    else:
+        args.results_file = args.results_file.expanduser()
+    args.results_path = args.results_file
+    return args
 
 
 def set_seed(seed: int) -> None:
@@ -503,6 +573,7 @@ def save_last_checkpoint(
     full_softmax: bool = False,
     genre_profile: bool = False,
     run_tag: str = "",
+    data_dir: str | Path = DEFAULT_DATA_DIR,
     genre_head: nn.Linear | None = None,
 ) -> None:
     """Atomically save full resumable training state after an epoch."""
@@ -519,6 +590,7 @@ def save_last_checkpoint(
         "full_softmax": full_softmax,
         "genre_profile": genre_profile,
         "run_tag": run_tag,
+        "data_dir": str(normalize_data_dir(Path(data_dir))),
         "stage": stage,
         "stage_epoch": stage_epoch,
         "global_epoch": global_epoch,
@@ -541,6 +613,25 @@ def load_last_checkpoint(last_checkpoint_path: Path) -> dict[str, Any]:
     return torch.load(last_checkpoint_path, map_location="cpu", weights_only=False)
 
 
+def validate_resume_data_dir(
+    resume_ckpt: dict[str, Any],
+    current_data_dir: Path,
+) -> None:
+    """Verify that a resumed checkpoint matches current_data_dir."""
+    expected = str(normalize_data_dir(current_data_dir))
+    ckpt_raw = resume_ckpt.get("data_dir")
+    if ckpt_raw is None:
+        # Checkpoints saved before data_dir recording belonged to DEFAULT_DATA_DIR.
+        ckpt_resolved = str(DEFAULT_DATA_DIR.resolve())
+    else:
+        ckpt_resolved = str(normalize_data_dir(Path(str(ckpt_raw))))
+    if ckpt_resolved != expected:
+        raise ValueError(
+            f"Resume checkpoint data_dir {ckpt_resolved!r} "
+            f"does not match --data-dir {expected!r}"
+        )
+
+
 def save_checkpoint(
     checkpoint_path: Path,
     model: RecoFoundationTransformerV1,
@@ -553,6 +644,7 @@ def save_checkpoint(
     full_softmax: bool = False,
     genre_profile: bool = False,
     run_tag: str = "",
+    data_dir: str | Path = DEFAULT_DATA_DIR,
 ) -> None:
     """Atomically save model weights and metadata to checkpoint_path."""
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -564,6 +656,7 @@ def save_checkpoint(
         "full_softmax": full_softmax,
         "genre_profile": genre_profile,
         "run_tag": run_tag,
+        "data_dir": str(normalize_data_dir(Path(data_dir))),
         "best_epoch": best_epoch,
         "best_val_metrics": best_val_metrics,
         "trainable_params": trainable_params,
@@ -632,6 +725,9 @@ def run_item_epoch(
             if model.use_genre_profile
             else None
         )
+
+        if not (targets != 0).any():
+            continue
 
         optimizer.zero_grad(set_to_none=True)
         if full_softmax:
@@ -724,6 +820,9 @@ def run_genre_epoch(
             else None
         )
 
+        if not (targets != 0).any():
+            continue
+
         optimizer.zero_grad(set_to_none=True)
         with autocast_ctx(device, use_bf16):
             hidden = model.encode(
@@ -754,10 +853,52 @@ def _extract_tag_from_settings(settings_str: str) -> str:
     return ""
 
 
+def _format_metric(val: float | None) -> str:
+    """Format a ranking metric as 6 decimals or 'N/A' when skipped."""
+    if val is None:
+        return "N/A"
+    return f"{val:.6f}"
+
+
+def build_key_settings(
+    args: argparse.Namespace,
+    *,
+    use_bf16: bool,
+    run_tag: str,
+) -> str:
+    """Build Key Settings summary string, appending data_dir only when non-default."""
+    loss_str = "full_softmax" if args.full_softmax else f"sampled{args.num_negatives}"
+    genre_profile_str = "on" if args.genre_profile else "off"
+    if args.mode == "direct":
+        schedule_str = f"epochs={args.epochs}"
+    else:
+        schedule_str = f"stage1={args.stage1_epochs}, stage2={args.stage2_epochs}"
+    settings_parts = [
+        f"dim={args.embed_dim}",
+        f"max_len={args.max_len}",
+        f"layers={args.num_layers}",
+        f"heads={args.num_heads}",
+        f"window={args.window}",
+        f"genre_profile={genre_profile_str}",
+        f"dropout={args.dropout}",
+        f"lr={args.lr}",
+        f"batch_size={args.batch_size}",
+        f"loss={loss_str}",
+        schedule_str,
+        f"patience={args.patience}",
+        f"prec={'bf16' if use_bf16 else 'fp32'}",
+    ]
+    if run_tag:
+        settings_parts.append(f"tag={run_tag}")
+    if not is_default_data_dir(args.data_dir):
+        settings_parts.append(f"data_dir={normalize_data_dir(args.data_dir)}")
+    return ", ".join(settings_parts)
+
+
 def _parse_existing_results_table(
     results_path: Path,
 ) -> dict[tuple[str, int, str], dict[str, str]]:
-    """Parse existing (mode, seed, tag) rows from results/transformer_v1.md if present."""
+    """Parse existing (mode, seed, tag) rows from a results markdown file if present."""
     if not results_path.is_file():
         return {}
     rows: dict[tuple[str, int, str], dict[str, str]] = {}
@@ -777,20 +918,40 @@ def _parse_existing_results_table(
     return rows
 
 
-def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
-    """Create or update results/transformer_v1.md with one row per (mode, seed, tag)."""
+def update_results_markdown(
+    results_path: Path,
+    row: dict[str, Any],
+    *,
+    data_dir: Path = DEFAULT_DATA_DIR,
+    num_users: int = 162_541,
+    num_items: int = 59_047,
+) -> None:
+    """Create or update a results markdown file with one row per (mode, seed, tag)."""
+    file_existed = results_path.is_file()
+    existing_text = results_path.read_text(encoding="utf-8") if file_existed else ""
+    existing_has_data_dir = any(
+        line.startswith("- Data directory:") for line in existing_text.splitlines()
+    )
     existing = _parse_existing_results_table(results_path)
+
+    resolved_data_dir = normalize_data_dir(data_dir)
+    default_data = is_default_data_dir(resolved_data_dir)
+
+    test_hr10_str = _format_metric(row.get("test_hr10"))
+    test_ndcg10_str = _format_metric(row.get("test_ndcg10"))
+    test_mrr10_str = _format_metric(row.get("test_mrr10"))
+
     formatted_line = (
         f"| {row['mode']} | {row['seed']} | {row['key_settings']} | {row['trainable_params']:,} | "
         f"{row['best_epoch']} | {row['val_hr10']:.6f} | {row['val_ndcg10']:.6f} | {row['val_mrr10']:.6f} | "
-        f"{row['test_hr10']:.6f} | {row['test_ndcg10']:.6f} | {row['test_mrr10']:.6f} | "
+        f"{test_hr10_str} | {test_ndcg10_str} | {test_mrr10_str} | "
         f"{row['runtime_s']:.1f}s | {row['peak_gpu_mb']:.1f} MiB | `{row['checkpoint_path']}` |"
     )
     tag = str(row.get("run_tag", "")).strip()
     key = (str(row["mode"]), int(row["seed"]), tag)
     existing[key] = {
         "line": formatted_line,
-        "test_ndcg10": f"{row['test_ndcg10']:.6f}",
+        "test_ndcg10": test_ndcg10_str,
     }
 
     gpu_name = (
@@ -808,36 +969,56 @@ def update_results_markdown(results_path: Path, row: dict[str, Any]) -> None:
         ),
     )
 
+    heading = "# Part 3 Transformer v1 Results" if default_data else "# Transformer v1 Results"
     lines = [
-        "# Part 3 Transformer v1 Results",
+        heading,
         "",
-        "Full-catalog ranking evaluation on MovieLens 25M (162,541 users, 59,047 item tokens, token 0 reserved for padding).",
+        (
+            f"Full-catalog ranking evaluation on MovieLens 25M "
+            f"({num_users:,} users, {num_items:,} item tokens, token 0 reserved for padding)."
+        ),
         "All runs use the frozen evaluation module in `src/metrics.py` with history masking.",
         "",
         f"- Date: {datetime.date.today().isoformat()}",
         f"- PyTorch: `{torch.__version__}`",
         f"- GPU: `{gpu_name}`",
-        f"- Baseline to beat (SASRec test NDCG@10): `{SASREC_TEST_NDCG10:.6f}`",
-        "",
-        "## Results Table",
-        "",
-        "| Mode | Seed | Key Settings | Params | Best Epoch | Val HR@10 | Val NDCG@10 | Val MRR@10 | Test HR@10 | Test NDCG@10 | Test MRR@10 | Runtime | Peak GPU Mem | Checkpoint Path |",
-        "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
+    if (not file_existed) or existing_has_data_dir or (not default_data):
+        lines.append(f"- Data directory: `{resolved_data_dir}`")
+    if default_data:
+        lines.append(
+            f"- Baseline to beat (SASRec test NDCG@10): `{SASREC_TEST_NDCG10:.6f}`"
+        )
+    lines.extend(
+        [
+            "",
+            "## Results Table",
+            "",
+            "| Mode | Seed | Key Settings | Params | Best Epoch | Val HR@10 | Val NDCG@10 | Val MRR@10 | Test HR@10 | Test NDCG@10 | Test MRR@10 | Runtime | Peak GPU Mem | Checkpoint Path |",
+            "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        ]
+    )
 
     for k in ordered_keys:
         lines.append(existing[k]["line"])
 
-    lines.extend(["", "## Comparison Against SASRec Baseline", ""])
-    for mode, seed, tag in ordered_keys:
-        test_ndcg = float(existing[(mode, seed, tag)]["test_ndcg10"])
-        diff = test_ndcg - SASREC_TEST_NDCG10
-        verdict = "beat" if test_ndcg > SASREC_TEST_NDCG10 else "did not beat"
-        run_label = f"seed {seed}, tag `{tag}`" if tag else f"seed {seed}"
-        lines.append(
-            f"- The `{mode}` arm ({run_label}) {verdict} the SASRec baseline "
-            f"(test NDCG@10 {test_ndcg:.6f} vs {SASREC_TEST_NDCG10:.6f}, delta {diff:+.6f})."
-        )
+    if default_data:
+        lines.extend(["", "## Comparison Against SASRec Baseline", ""])
+        for mode, seed, tag in ordered_keys:
+            test_ndcg_raw = existing[(mode, seed, tag)]["test_ndcg10"]
+            run_label = f"seed {seed}, tag `{tag}`" if tag else f"seed {seed}"
+            if test_ndcg_raw == "N/A":
+                lines.append(
+                    f"- The `{mode}` arm ({run_label}) skipped test evaluation (`--skip-test-eval`)."
+                )
+                continue
+            test_ndcg = float(test_ndcg_raw)
+            diff = test_ndcg - SASREC_TEST_NDCG10
+            verdict = "beat" if test_ndcg > SASREC_TEST_NDCG10 else "did not beat"
+            lines.append(
+                f"- The `{mode}` arm ({run_label}) {verdict} the SASRec baseline "
+                f"(test NDCG@10 {test_ndcg:.6f} vs {SASREC_TEST_NDCG10:.6f}, delta {diff:+.6f})."
+            )
 
     results_path.parent.mkdir(parents=True, exist_ok=True)
     results_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -864,8 +1045,10 @@ def main() -> None:
         torch.set_float32_matmul_precision("high")
 
     t_start = time.perf_counter()
+    resolved_data_dir = normalize_data_dir(args.data_dir)
+    default_data = is_default_data_dir(resolved_data_dir)
     data = SequenceData.load(
-        args.data_dir,
+        resolved_data_dir,
         max_users=args.max_users,
         include_genre_profiles=args.genre_profile,
         genre_map_path=args.genre_map_path,
@@ -918,6 +1101,7 @@ def main() -> None:
     )
     genre_profile_str = "on" if args.genre_profile else "off"
     tag_info = f", tag={run_tag}" if run_tag else ""
+    data_dir_info = "" if default_data else f", data_dir={resolved_data_dir}"
     print(
         f"Mode={args.mode} | device={device} | precision={'bf16' if use_bf16 else 'fp32'} | "
         f"users={data.num_users:,} (eval={num_eval_users:,}) | items={data.num_items:,} | "
@@ -928,9 +1112,11 @@ def main() -> None:
         f"Config: dim={args.embed_dim}, max_len={args.max_len}, layers={args.num_layers}, "
         f"heads={args.num_heads}, window={args.window}, genre_profile={genre_profile_str}, "
         f"dropout={args.dropout}, lr={args.lr}, batch_size={args.batch_size}, "
-        f"loss={loss_str}{chunk_info}, patience={args.patience}, seed={args.seed}{tag_info}",
+        f"loss={loss_str}{chunk_info}, patience={args.patience}, seed={args.seed}"
+        f"{tag_info}{data_dir_info}",
         flush=True,
     )
+    print(f"Data directory:       {resolved_data_dir}", flush=True)
     print(f"Best checkpoint path: {checkpoint_path}", flush=True)
     print(f"Last checkpoint path: {last_checkpoint_path}", flush=True)
 
@@ -949,6 +1135,7 @@ def main() -> None:
     if args.resume:
         if last_checkpoint_path.is_file():
             resume_ckpt = load_last_checkpoint(last_checkpoint_path)
+            validate_resume_data_dir(resume_ckpt, resolved_data_dir)
             if resume_ckpt.get("mode") != args.mode:
                 raise ValueError(
                     f"Resume checkpoint mode {resume_ckpt.get('mode')!r} "
@@ -1013,8 +1200,13 @@ def main() -> None:
             genre_map, token_genres_np = load_genre_mapping(
                 genre_map_path=args.genre_map_path,
                 token_genres_path=args.token_genres_path,
-                items_path=args.data_dir / "items.parquet",
+                items_path=resolved_data_dir / "items.parquet",
             )
+            if len(token_genres_np) != data.num_items + 1:
+                raise ValueError(
+                    f"token_genres length {len(token_genres_np)} does not match "
+                    f"data.num_items + 1 ({data.num_items + 1}) for {resolved_data_dir}"
+                )
             num_genres = int(genre_map["num_genres"])
             token_genres_gpu = torch.from_numpy(token_genres_np.astype(np.int64)).to(
                 device
@@ -1122,6 +1314,7 @@ def main() -> None:
                     full_softmax=args.full_softmax,
                     genre_profile=args.genre_profile,
                     run_tag=run_tag,
+                    data_dir=resolved_data_dir,
                     genre_head=genre_head,
                 )
 
@@ -1151,6 +1344,7 @@ def main() -> None:
                     full_softmax=args.full_softmax,
                     genre_profile=args.genre_profile,
                     run_tag=run_tag,
+                    data_dir=resolved_data_dir,
                 )
         elif resume_ckpt is not None and resumed_stage == "stage1":
             # Stage 1 had already completed; restore RNG state before starting Stage 2 fresh.
@@ -1240,6 +1434,7 @@ def main() -> None:
                     full_softmax=args.full_softmax,
                     genre_profile=args.genre_profile,
                     run_tag=run_tag,
+                    data_dir=resolved_data_dir,
                 )
                 marker = " *best*"
             else:
@@ -1266,6 +1461,7 @@ def main() -> None:
                 full_softmax=args.full_softmax,
                 genre_profile=args.genre_profile,
                 run_tag=run_tag,
+                data_dir=resolved_data_dir,
             )
 
             print(
@@ -1356,28 +1552,7 @@ def main() -> None:
         and args.eval_users is None
         and args.max_steps_per_epoch is None
     )
-    if args.mode == "direct":
-        schedule_str = f"epochs={args.epochs}"
-    else:
-        schedule_str = f"stage1={args.stage1_epochs}, stage2={args.stage2_epochs}"
-    settings_parts = [
-        f"dim={args.embed_dim}",
-        f"max_len={args.max_len}",
-        f"layers={args.num_layers}",
-        f"heads={args.num_heads}",
-        f"window={args.window}",
-        f"genre_profile={genre_profile_str}",
-        f"dropout={args.dropout}",
-        f"lr={args.lr}",
-        f"batch_size={args.batch_size}",
-        f"loss={loss_str}",
-        schedule_str,
-        f"patience={args.patience}",
-        f"prec={'bf16' if use_bf16 else 'fp32'}",
-    ]
-    if run_tag:
-        settings_parts.append(f"tag={run_tag}")
-    key_settings = ", ".join(settings_parts)
+    key_settings = build_key_settings(args, use_bf16=use_bf16, run_tag=run_tag)
 
     print(f"\n=== Transformer v1 ({args.mode}) Summary ===", flush=True)
     print(f"Date:             {datetime.date.today().isoformat()}")
@@ -1401,7 +1576,14 @@ def main() -> None:
     print(f"Peak GPU memory:  {overall_peak_mb:.1f} MiB ({overall_peak_mb / 1024.0:.2f} GiB)")
     print(f"Checkpoint:       {checkpoint_path}")
 
-    if is_full_run and not args.no_write_results and test_metrics is not None:
+    is_custom_results_file = (
+        args.results_file_explicit
+        and args.results_file.resolve() != DEFAULT_RESULTS_PATH.resolve()
+    )
+    should_write_results = (not args.no_write_results) and (
+        (is_full_run and test_metrics is not None) or is_custom_results_file
+    )
+    if should_write_results:
         row = {
             "mode": args.mode,
             "seed": args.seed,
@@ -1412,15 +1594,21 @@ def main() -> None:
             "val_hr10": best_val_metrics["hr@10"],
             "val_ndcg10": best_val_metrics["ndcg@10"],
             "val_mrr10": best_val_metrics["mrr@10"],
-            "test_hr10": test_metrics["hr@10"],
-            "test_ndcg10": test_metrics["ndcg@10"],
-            "test_mrr10": test_metrics["mrr@10"],
+            "test_hr10": test_metrics["hr@10"] if test_metrics is not None else None,
+            "test_ndcg10": test_metrics["ndcg@10"] if test_metrics is not None else None,
+            "test_mrr10": test_metrics["mrr@10"] if test_metrics is not None else None,
             "runtime_s": total_runtime,
             "peak_gpu_mb": overall_peak_mb,
             "checkpoint_path": str(checkpoint_path),
         }
-        update_results_markdown(args.results_path, row)
-        print(f"Updated results table at {args.results_path}", flush=True)
+        update_results_markdown(
+            args.results_file,
+            row,
+            data_dir=resolved_data_dir,
+            num_users=data.num_users,
+            num_items=data.num_items,
+        )
+        print(f"Updated results table at {args.results_file}", flush=True)
 
 
 if __name__ == "__main__":

@@ -27,12 +27,11 @@ DEFAULT_TOKEN_GENRES_PATH = _script_dir / "token_genres.npy"
 DEFAULT_MAX_LEN = 500
 
 
-def build_genre_mapping(
+def compute_genre_mapping(
     items_path: Path = DEFAULT_DATA_DIR / "items.parquet",
-    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
-    token_genres_path: Path = DEFAULT_TOKEN_GENRES_PATH,
 ) -> tuple[dict[str, Any], np.ndarray]:
-    """Build first-genre mapping JSON and per-token genre ID array from items.parquet."""
+    """Compute first-genre mapping dict and per-token genre ID array from items.parquet."""
+    items_path = Path(items_path).expanduser()
     items = pd.read_parquet(items_path, columns=["token_id", "genres"])
     token_ids = items["token_id"].to_numpy(dtype=np.int64)
     num_items = len(items)
@@ -61,6 +60,18 @@ def build_genre_mapping(
         "padding_token_id": 0,
         "padding_genre_id": -1,
     }
+    return genre_map, token_genres
+
+
+def build_genre_mapping(
+    items_path: Path = DEFAULT_DATA_DIR / "items.parquet",
+    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
+    token_genres_path: Path = DEFAULT_TOKEN_GENRES_PATH,
+) -> tuple[dict[str, Any], np.ndarray]:
+    """Build first-genre mapping JSON and per-token genre ID array from items.parquet."""
+    genre_map, token_genres = compute_genre_mapping(items_path)
+    genre_map_path = Path(genre_map_path).expanduser()
+    token_genres_path = Path(token_genres_path).expanduser()
 
     genre_map_path.parent.mkdir(parents=True, exist_ok=True)
     with genre_map_path.open("w", encoding="utf-8") as f:
@@ -73,11 +84,20 @@ def build_genre_mapping(
 
 
 def load_genre_mapping(
-    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
-    token_genres_path: Path = DEFAULT_TOKEN_GENRES_PATH,
+    genre_map_path: Path | None = DEFAULT_GENRE_MAP_PATH,
+    token_genres_path: Path | None = DEFAULT_TOKEN_GENRES_PATH,
     items_path: Path | None = DEFAULT_DATA_DIR / "items.parquet",
 ) -> tuple[dict[str, Any], np.ndarray]:
-    """Load genre_map.json and token_genres.npy, building them first if missing."""
+    """Load genre_map.json and token_genres.npy, or compute in-memory when paths are None."""
+    if genre_map_path is None or token_genres_path is None:
+        if items_path is None:
+            raise ValueError(
+                "items_path is required when genre_map_path or token_genres_path is None"
+            )
+        return compute_genre_mapping(items_path)
+
+    genre_map_path = Path(genre_map_path).expanduser()
+    token_genres_path = Path(token_genres_path).expanduser()
     if not genre_map_path.is_file() or not token_genres_path.is_file():
         if items_path is None:
             raise FileNotFoundError(
@@ -98,7 +118,7 @@ def load_genre_mapping(
 
 def build_item_genre_vectors(
     items_path: Path = DEFAULT_DATA_DIR / "items.parquet",
-    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
+    genre_map_path: Path | None = DEFAULT_GENRE_MAP_PATH,
     *,
     dtype: np.dtype[Any] | type[np.floating[Any]] = np.float32,
 ) -> np.ndarray:
@@ -106,20 +126,10 @@ def build_item_genre_vectors(
 
     Row 0 (padding token) is the zero vector. Every real movie row is uniform over its
     pipe-separated genres in items.parquet and sums to 1. "(no genres listed)" maps to
-    genre 0 alone.
+    genre 0 alone. When genre_map_path is None, the genre vocabulary is derived directly
+    from items_path without reading or writing external mapping files.
     """
-    with genre_map_path.open("r", encoding="utf-8") as f:
-        genre_map = json.load(f)
-    genre_to_id: dict[str, int] = genre_map["genre_to_id"]
-    num_genres = int(genre_map["num_genres"])
-    if num_genres < 1:
-        raise ValueError(f"num_genres must be positive, got {num_genres}")
-    if genre_to_id.get("(no genres listed)") != 0:
-        raise ValueError(
-            f"Expected '(no genres listed)' at genre ID 0 in {genre_map_path}, "
-            f"got {genre_to_id.get('(no genres listed)')!r}"
-        )
-
+    items_path = Path(items_path).expanduser()
     items = pd.read_parquet(items_path, columns=["token_id", "genres"])
     token_ids = items["token_id"].to_numpy(dtype=np.int64)
     num_items = len(items)
@@ -130,10 +140,49 @@ def build_item_genre_vectors(
     if items["genres"].isna().any():
         raise ValueError("items.parquet contains null genres")
 
+    genres_series = items["genres"].astype(str)
+    if genre_map_path is not None:
+        resolved_genre_map_path = Path(genre_map_path).expanduser()
+        with resolved_genre_map_path.open("r", encoding="utf-8") as f:
+            genre_map = json.load(f)
+        genre_to_id: dict[str, int] = genre_map["genre_to_id"]
+        num_genres = int(genre_map["num_genres"])
+        if num_genres < 1:
+            raise ValueError(f"num_genres must be positive, got {num_genres}")
+        if genre_to_id.get("(no genres listed)") != 0:
+            raise ValueError(
+                f"Expected '(no genres listed)' at genre ID 0 in {resolved_genre_map_path}, "
+                f"got {genre_to_id.get('(no genres listed)')!r}"
+            )
+    else:
+        all_genres = sorted(
+            {
+                genre
+                for genres_str in genres_series
+                for genre in (
+                    ["(no genres listed)"]
+                    if genres_str == "(no genres listed)"
+                    else genres_str.split("|")
+                )
+            }
+        )
+        genre_to_id = {genre: idx for idx, genre in enumerate(all_genres)}
+        num_genres = len(all_genres)
+        if num_genres < 1:
+            raise ValueError(f"num_genres must be positive, got {num_genres}")
+        if (
+            "(no genres listed)" in genre_to_id
+            and genre_to_id["(no genres listed)"] != 0
+        ):
+            raise ValueError(
+                f"Expected '(no genres listed)' at genre ID 0, "
+                f"got {genre_to_id['(no genres listed)']!r}"
+            )
+
     vectors = np.zeros((num_items + 1, num_genres), dtype=np.float64)
-    for tid, genres_str in zip(token_ids, items["genres"].astype(str)):
+    for tid, genres_str in zip(token_ids, genres_series):
         if genres_str == "(no genres listed)":
-            vectors[tid, 0] = 1.0
+            vectors[tid, genre_to_id["(no genres listed)"]] = 1.0
             continue
         parts = genres_str.split("|")
         if not parts or any(not g for g in parts):
@@ -296,9 +345,10 @@ class SequenceData:
         *,
         max_users: int | None = None,
         include_genre_profiles: bool = False,
-        genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
+        genre_map_path: Path | None = None,
     ) -> SequenceData:
         """Load items.parquet and sequences.parquet from data_dir."""
+        data_dir = Path(data_dir).expanduser()
         items_table = pq.read_table(data_dir / "items.parquet", columns=["token_id"])
         num_items = items_table.num_rows
 
@@ -389,9 +439,20 @@ class SequenceData:
         train_genre_profiles: np.ndarray | None = None
         test_last_genre_profiles: np.ndarray | None = None
         if include_genre_profiles:
+            if genre_map_path is not None:
+                effective_genre_map_path: Path | None = Path(genre_map_path).expanduser()
+            elif (
+                data_dir.resolve() == DEFAULT_DATA_DIR.resolve()
+                and DEFAULT_GENRE_MAP_PATH.is_file()
+            ):
+                effective_genre_map_path = DEFAULT_GENRE_MAP_PATH
+            elif (data_dir / "genre_map.json").is_file():
+                effective_genre_map_path = data_dir / "genre_map.json"
+            else:
+                effective_genre_map_path = None
             item_genre_vectors = build_item_genre_vectors(
                 items_path=data_dir / "items.parquet",
-                genre_map_path=genre_map_path,
+                genre_map_path=effective_genre_map_path,
                 dtype=np.float64,
             )
             train_genre_profiles, test_last_genre_profiles = (
@@ -654,6 +715,7 @@ def verify_test_validation_append(
     if num_sample_users < 100:
         raise ValueError(f"num_sample_users must be at least 100, got {num_sample_users}")
 
+    data_dir = Path(data_dir).expanduser()
     data = SequenceData.load(data_dir)
     seq_table = pq.read_table(
         data_dir / "sequences.parquet",
@@ -700,7 +762,7 @@ def verify_test_validation_append(
 def verify_genre_profiles(
     data_dir: Path = DEFAULT_DATA_DIR,
     *,
-    genre_map_path: Path = DEFAULT_GENRE_MAP_PATH,
+    genre_map_path: Path | None = None,
     num_sample_users: int = 3,
     max_len: int = DEFAULT_MAX_LEN,
     max_users: int | None = None,
@@ -710,17 +772,33 @@ def verify_genre_profiles(
     if num_sample_users < 1:
         raise ValueError(f"num_sample_users must be positive, got {num_sample_users}")
 
+    data_dir = Path(data_dir).expanduser()
+    if genre_map_path is not None:
+        effective_genre_map_path: Path | None = Path(genre_map_path).expanduser()
+    elif (
+        data_dir.resolve() == DEFAULT_DATA_DIR.resolve()
+        and DEFAULT_GENRE_MAP_PATH.is_file()
+    ):
+        effective_genre_map_path = DEFAULT_GENRE_MAP_PATH
+    elif (data_dir / "genre_map.json").is_file():
+        effective_genre_map_path = data_dir / "genre_map.json"
+    else:
+        effective_genre_map_path = None
+
     data = SequenceData.load(
         data_dir,
         max_users=max_users,
         include_genre_profiles=True,
-        genre_map_path=genre_map_path,
+        genre_map_path=effective_genre_map_path,
     )
     assert data.train_genre_profiles is not None
     assert data.test_last_genre_profiles is not None
 
-    with genre_map_path.open("r", encoding="utf-8") as f:
-        genre_map = json.load(f)
+    if effective_genre_map_path is not None:
+        with effective_genre_map_path.open("r", encoding="utf-8") as f:
+            genre_map = json.load(f)
+    else:
+        genre_map, _ = compute_genre_mapping(data_dir / "items.parquet")
     genre_to_id: dict[str, int] = genre_map["genre_to_id"]
     num_genres = int(genre_map["num_genres"])
 
@@ -798,7 +876,7 @@ def verify_genre_profiles(
     # stored profiles at positions 0..k are bitwise identical to the untruncated ones.
     item_vecs = build_item_genre_vectors(
         items_path=data_dir / "items.parquet",
-        genre_map_path=genre_map_path,
+        genre_map_path=effective_genre_map_path,
         dtype=np.float64,
     )
     causality_user = int(sampled_users[0])
@@ -840,10 +918,8 @@ def verify_genre_profiles(
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA_DIR)
-    parser.add_argument("--genre-map-path", type=Path, default=DEFAULT_GENRE_MAP_PATH)
-    parser.add_argument(
-        "--token-genres-path", type=Path, default=DEFAULT_TOKEN_GENRES_PATH
-    )
+    parser.add_argument("--genre-map-path", type=Path, default=None)
+    parser.add_argument("--token-genres-path", type=Path, default=None)
     parser.add_argument(
         "--build-genre-map",
         action="store_true",
@@ -861,25 +937,33 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--sample-users", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
+    args = parser.parse_args()
+    args.data_dir = args.data_dir.expanduser()
+    if args.genre_map_path is not None:
+        args.genre_map_path = args.genre_map_path.expanduser()
+    if args.token_genres_path is not None:
+        args.token_genres_path = args.token_genres_path.expanduser()
+    return args
 
 
 def main() -> None:
     args = _parse_args()
     if args.build_genre_map:
+        genre_map_path = args.genre_map_path or DEFAULT_GENRE_MAP_PATH
+        token_genres_path = args.token_genres_path or DEFAULT_TOKEN_GENRES_PATH
         genre_map, token_genres = build_genre_mapping(
             items_path=args.data_dir / "items.parquet",
-            genre_map_path=args.genre_map_path,
-            token_genres_path=args.token_genres_path,
+            genre_map_path=genre_map_path,
+            token_genres_path=token_genres_path,
         )
         print(
             f"Built genre map with {genre_map['num_genres']} genres for "
             f"{genre_map['num_items']:,} items."
         )
-        print(f"Saved mapping to {args.genre_map_path}")
+        print(f"Saved mapping to {genre_map_path}")
         print(
             f"Saved token genre array {token_genres.shape} ({token_genres.dtype}) "
-            f"to {args.token_genres_path}"
+            f"to {token_genres_path}"
         )
     elif args.verify_test_append:
         checked = verify_test_validation_append(

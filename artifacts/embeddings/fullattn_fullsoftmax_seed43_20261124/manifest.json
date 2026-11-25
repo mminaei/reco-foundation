@@ -1,0 +1,109 @@
+{
+  "artifact_version": "fullattn_fullsoftmax_seed43_20261124",
+  "created_at": "2026-11-24T23:08:11.858410-06:00",
+  "export_script": "src/export_embeddings.py",
+  "git_commit": "7d9eec24c55f99b317daad3c2defde3cd203f080",
+  "git_tracked_dirty": false,
+  "checkpoint": {
+    "path": "/home/mohsen/data/movielens/processed/checkpoints/transformer_v1_direct_seed43_fullattn_fullsoftmax.pt",
+    "sha256": "9fd00d0f81153d48aa55a5d3ec728f5fbbb8a45a6110d103743038024340ad5d",
+    "settings": "mode=direct, seed=43, num_items=59047, dim=256, max_len=500, layers=7, heads=8, window=0, genre_profile=off, dropout=0.2, loss=full_softmax, best_epoch=50, trainable_params=20777216, tag=fullattn_fullsoftmax",
+    "results_table_settings": "dim=256, max_len=500, layers=7, heads=8, window=0, genre_profile=off, dropout=0.2, lr=0.001, batch_size=64, loss=full_softmax, epochs=50, patience=6, prec=bf16, tag=fullattn_fullsoftmax",
+    "metadata": {
+      "model_config": {
+        "num_items": 59047,
+        "embed_dim": 256,
+        "max_len": 500,
+        "num_layers": 7,
+        "num_heads": 8,
+        "window_size": 0,
+        "dropout": 0.2
+      },
+      "mode": "direct",
+      "seed": 43,
+      "full_softmax": true,
+      "genre_profile": false,
+      "run_tag": "fullattn_fullsoftmax",
+      "best_epoch": 50,
+      "best_val_metrics": {
+        "hr@10": 0.3486874081001101,
+        "ndcg@10": 0.21168042493748856,
+        "mrr@10": 0.169642062471564
+      },
+      "trainable_params": 20777216
+    }
+  },
+  "data_fingerprints": {
+    "data_dir": "/home/mohsen/data/movielens/processed",
+    "sequences_parquet": {
+      "path": "/home/mohsen/data/movielens/processed/sequences.parquet",
+      "sha256": "3b45725039f0283783ff4a8c384ceab68ffbeb014af89e2b01e696515a84d0b2"
+    },
+    "items_parquet": {
+      "path": "/home/mohsen/data/movielens/processed/items.parquet",
+      "sha256": "0e5d0ffa1a216af6a18486f6282a180a83ea3772eb4e4e2cc73bffc201dcafa2"
+    }
+  },
+  "counts": {
+    "num_items": 59047,
+    "num_users": 162541
+  },
+  "definitions": {
+    "item_embedding": "model.item_emb.weight rows for tokens 1..59047 (row 0 padding excluded), raw float32, aligned with items.parquet movieId",
+    "user_embedding": "final transformer hidden state over train history only",
+    "user_event_counts": "number of non-padding train events fed to the transformer per user (min(len(train_tokens), max_len=500)), aligned with ascending userId"
+  },
+  "inference": {
+    "device": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "autocast_precision": "bf16",
+    "batch_size": 512,
+    "max_len": 500,
+    "normalized": false,
+    "user_ordering": "ascending_user_id",
+    "users_truncated_to_max_len": 9598
+  },
+  "arrays": {
+    "item_embeddings.npy": {
+      "shape": [
+        59047,
+        256
+      ],
+      "dtype": "float32",
+      "size_bytes": 60464256,
+      "sha256": "6ce16c357389b7a2b41487598f1b49f56bf2ab03fbd8ad6143309f795177bdbb"
+    },
+    "user_embeddings.npy": {
+      "shape": [
+        162541,
+        256
+      ],
+      "dtype": "float32",
+      "size_bytes": 166442112,
+      "sha256": "869e0d9b466a438edde825ffde59bcda34949005c1440aacb26f26858cc32a9e"
+    },
+    "item_ids.npy": {
+      "shape": [
+        59047
+      ],
+      "dtype": "int32",
+      "size_bytes": 236316,
+      "sha256": "e2f0fcdbbaa513e7410cad91c06fb01b83ba97bb993b2ee02cda9248adfc1696"
+    },
+    "user_ids.npy": {
+      "shape": [
+        162541
+      ],
+      "dtype": "int32",
+      "size_bytes": 650292,
+      "sha256": "a1fc5168259466a4988aa1c848e2885d02613d5c09a75b943987cf2c3e64a234"
+    },
+    "user_event_counts.npy": {
+      "shape": [
+        162541
+      ],
+      "dtype": "int32",
+      "size_bytes": 650292,
+      "sha256": "0a6f21456f3708ee61063b3a1f0092e85a7c1bb723fc0fd4d579c0f2fa85cfa3"
+    }
+  }
+}

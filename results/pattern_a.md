@@ -116,3 +116,82 @@ Although the MLP beat raw dot product dramatically on the **257-item holdout set
 ## Staleness: The Core Cost of Pattern A
 
 The single largest quality loss in this entire experiment happens before any downstream ranker runs: simply freezing the foundation model's user state at the end of `train` history and scoring `test_token` one event later (without observing `validation_token`) drops full-catalog `NDCG@10` from `0.193148` to `0.141367` (`-26.8%`), `HR@10` from `0.315680` to `0.249106` (`-21.1%`), and `Recall@500` from `0.891160` on validation to `0.841535` on test (`-4.96` percentage points). That is the exact drawback Netflix flags for integration Pattern 1 (batch-published embeddings consumed as features): because user embeddings are materialized offline on a periodic cadence, they are inherently a stale snapshot of historical taste that lags behind the user's most recent actions. In production, where batch refreshes run hourly or daily rather than after every event, a user's live session — the genre pivot they started five minutes ago, the movie they just finished or abandoned, or the search they just ran — is completely invisible to the frozen embedding, leaving both Stage 1 recall and Stage 2 personalization permanently behind real-time intent. Pattern A buys sub-millisecond serving (`0.78 ms` p50, `0.99 ms` p99, `3.7x–4.2x` faster than running even our modest 7-layer transformer online) and clean organizational decoupling between the foundation-model team and downstream product rankers, but in production it only works well for slowly evolving long-term preferences unless paired with fresh real-time session features or an online/incremental user-state update path.
+
+---
+
+## Part 9.1: Fixing the Pattern A MLP (Training-Serving Skew)
+
+Retrained **only** the Stage 2 MLP ranker so that training matches top-500 cascade serving, using the exact same Part 8 embedding artifact, user split, features, and MLP architecture as Part 9.
+
+- **Date:** 2026-11-25
+- **Script & Mode:** `src/pattern_a_ranker.py --fixed-mlp --seed 42 --user-batch-size 64 --lr 0.001 --max-epochs 30 --patience 5` (Part 9's default code path left completely unchanged)
+- **Embedding Artifact (sole source):** `artifacts/embeddings/fullattn_fullsoftmax_seed43_20261124/` (identical manifest verification; Transformer checkpoint never loaded)
+- **Seed:** `42`
+- **Hardware / Software:** `NVIDIA GeForce RTX 5080 Laptop GPU` (16 GB VRAM), PyTorch `2.11.0+cu128`, Python `3.12.16`
+- **Total Runtime:** `97.2s` (~1.6 minutes; well under the 10-minute tmux threshold so no tmux session was required)
+- **Test-set discipline (explicit note):** This is the **second test evaluation** for Pattern A (after Part 9). All design changes below were **frozen beforehand solely from Part 9's test-free holdout diagnostic** (`results/pattern_a.md` above); `test_tokens` was evaluated once on the selected epoch-4 checkpoint with zero post-test tuning or retries.
+
+### Changed Variables vs Part 9
+
+Everything outside these three variables stayed identical to Part 9 (same `152,541` train / `10,000` holdout user split with seed `42`, same 7 scalar features + `[user_emb, item_emb, user_emb * item_emb]` 775-dim input, same `775 -> 256 -> 64 -> 1` ReLU + `Dropout(0.1)` MLP with `215,169` parameters, `Adam(lr=0.001)`, max `30` epochs, patience `5`):
+
+| Variable | Part 9 (Broken MLP) | Part 9.1 (Fixed MLP) |
+| --- | --- | --- |
+| **Training pool** | 257 items/user: 1 positive + 199 hard negatives (`ranks 1–199`) + 57 uniform random negatives | Full Stage 1 top-500 validation candidates (`train` history masked); positive `validation_token` appended at slot 500 only when outside top-500. No random negatives, no separate hard negative mining. |
+| **Loss & batching** | Pointwise unweighted `BCEWithLogitsLoss`, `8,192` pairs/step | Listwise softmax cross-entropy (`F.cross_entropy` over each user's 500- or 501-item pool with padding masked to `-inf`), `64` users/step |
+| **Model selection metric** | Holdout `NDCG@10` on the biased 257-item scored set | Holdout **TRUE top-500 cascade** `NDCG@10` on validation (no appending; missed targets score `0`) |
+
+*Preprocessing note:* As in Part 9, the 7-feature standardization scaler (`FeatureScaler`) is fit strictly on the ranker-train pool (`76,287,070` valid pairs; never touching holdout or test). Because random tail items are removed from the training pool, ranker-train feature stats shift to the serving distribution (`dot`: mean `4.65813`, std `1.87056`; `cosine`: `0.13110 / 0.04837`; `item_log_popularity`: `8.36724 / 1.57602`; `item_norm`: `4.53313 / 0.56722`; `user_norm`: `7.92129 / 1.24026`; `user_event_count`: `126.66600 / 135.44727`; `genre_match`: `0.30126 / 0.13678`).
+
+### Appended-Positive Count (Task 1)
+
+- **Ranker-train users (`152,541` total):** **`16,570`** users (**`10.86%`**) had `validation_token` outside their Stage 1 top-500 candidates and had it appended at slot 500 (`pool_size = 501`), while `135,971` users (`89.14%`) already contained their positive inside top-500 (`pool_size = 500`). Total valid ranker-train pairs: `76,287,070` (`152,541 * 500 + 16,570`), verified zero duplicates and zero train-history collisions across all users.
+- **Ranker-holdout users (`10,000` total):** `1,121` users (`11.21%`) had `validation_token` outside top-500 and were **never appended** (they score `0.0` at evaluation time, keeping the `Val Recall@500 = 0.891160` ceiling honest; `16,570 + 1,121 = 17,691 = 162,541 * (1 - 0.891160)`).
+
+### Holdout Cascade Curve Summary (Task 2)
+
+Evaluated after every epoch on the `10,000` holdout users as a true Stage 1 top-500 validation cascade (no appending). Stage 1 raw dot baseline on these exact holdout users: `HR@10 = 0.353700`, `NDCG@10 = 0.216347`, `MRR@10 = 0.174140` (Part 9 linear: `0.210683`; Part 9 broken MLP: `0.098501`).
+
+- **Best epoch:** **Epoch 4** (early stopped at **Epoch 9**, patience `5`, `76.5s` training time)
+- **Best holdout cascade metrics (Epoch 4):** `HR@10 = 0.350100`, **`NDCG@10 = 0.216883`** (`+0.000536` over Stage 1 dot), `MRR@10 = 0.175903` (`+0.001763` over Stage 1 dot)
+
+| Epoch | Train Listwise CE | Holdout Cascade HR@10 | Holdout Cascade NDCG@10 | Holdout Cascade MRR@10 | Epoch Time (s) | Note |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 4.540217 | 0.347800 | 0.213639 | 0.172379 | 8.73 | best |
+| 2 | 4.401525 | 0.350400 | 0.215788 | 0.174458 | 8.43 | best |
+| 3 | 4.357081 | 0.350900 | 0.216529 | 0.175184 | 8.44 | best |
+| **4** | **4.317764** | **0.350100** | **0.216883** | **0.175903** | **8.46** | **selected best** |
+| 5 | 4.279187 | 0.350800 | 0.215983 | 0.174518 | 8.49 | |
+| 6 | 4.238713 | 0.350000 | 0.214182 | 0.172489 | 8.47 | |
+| 7 | 4.204541 | 0.345800 | 0.212621 | 0.171605 | 8.50 | |
+| 8 | 4.166802 | 0.344100 | 0.211043 | 0.170191 | 8.46 | |
+| 9 | 4.131954 | 0.340700 | 0.208904 | 0.168447 | 8.50 | early stop |
+
+### Verification: Stage 1 Rank-Bucket Logit Diagnostic (Task 3)
+
+Measured on the `10,000` holdout users' unmodified validation top-500 candidates (zero test involvement). The U-shaped jump after rank 199 is **completely eliminated**: mean fixed-MLP logits decrease **strictly monotonically** across all 8 Stage 1 rank buckets, with a smooth `-0.121` step across the `181–199` to `200–210` boundary (`-5.974 -> -6.095`), closely tracking the raw `dot` step (`+4.754 -> +4.629`, `-0.125`).
+
+| Stage-1 Retrieval Rank Bucket | Mean Raw `dot` | Part 9 Linear Logit | Part 9 Broken MLP Logit | **Part 9.1 Fixed MLP Logit** |
+| --- | ---: | ---: | ---: | ---: |
+| Ranks `1–10` | +8.949 | -4.351 | -4.057 | **-2.003** |
+| Ranks `11–50` | +7.305 | -5.032 | -5.463 | **-3.530** |
+| Ranks `51–100` | +6.138 | -5.509 | -6.545 | **-4.638** |
+| Ranks `101–180` | +5.244 | -5.874 | -7.192 | **-5.501** |
+| Ranks `181–199` | +4.754 | -6.076 | -7.005 | **-5.974** |
+| Ranks `200–210` | +4.629 | -6.126 | -6.744 | **-6.095** |
+| Ranks `211–300` | +4.263 | -6.278 | -5.480 | **-6.439** |
+| Ranks `301–500` | +3.448 | -6.615 | -3.370 | **-6.893** |
+
+### Final Protocol A Test Results (Task 4, All 162,541 Users)
+
+Evaluated once on Protocol A test (`train_tokens + validation_token` masked, frozen `src/metrics.py::evaluate_ranking`, verified `0` mismatches on tie-free users vs direct candidate-set metrics). **Latency is unchanged** (identical MLP architecture and top-500 candidate pool); Part 9's measured cascade latency (`p50 = 0.778 ms`, `p99 = 0.990 ms`) stands and was not remeasured.
+
+| Model / Serving Path | Test Recall@500 (Ceiling) | Test HR@10 | Test NDCG@10 | Test MRR@10 | Delta NDCG@10 vs E2E | Delta NDCG@10 vs Stage 1 | Latency p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Transformer end-to-end (restated, sees `train + val`) | — | 0.315680 | 0.193148 | 0.155590 | 0.000000 | +0.051781 (+36.6%) | 2.899 / 3.274 (3.270* / 3.911*) |
+| Stage 1 dot product only (frozen `train`-only embeddings) | 0.841535 | 0.249106 | 0.141367 | 0.108540 | -0.051781 (-26.8%) | 0.000000 (0.0%) | 0.475 / 0.618 |
+| Cascade + linear ranker (Part 9, top-500 + 7 scalars) | 0.841535 | 0.247390 | 0.140473 | 0.107881 | -0.052675 (-27.3%) | -0.000894 (-0.6%) | — |
+| Cascade + broken MLP (Part 9, 257-set BCE) | 0.841535 | 0.090353 | 0.059895 | 0.050376 | -0.133253 (-69.0%) | -0.081472 (-57.6%) | 0.778 / 0.990 |
+| **Cascade + fixed MLP (Part 9.1, top-500 listwise CE)** | **0.841535** | **0.253678** | **0.145075** | **0.111914** | **-0.048073 (-24.9%)** | **+0.003708 (+2.6%)** | **0.778 / 0.990 (Part 9 stands)** |
+
+- **Takeaway:** Matching the training pool and listwise objective to top-500 cascade serving completely fixes the training-serving skew (`0.059895 -> 0.145075` Test NDCG@10, `2.42x` recovery) and enables the MLP ranker to **beat** both Stage 1 dot product (`+0.003708` NDCG@10 / `+2.6%`, `+0.004571` HR@10 / `+1.8%`, `+0.003374` MRR@10 / `+3.1%`) and Part 9's linear ranker (`+0.004602` NDCG@10) using only the frozen Part 8 artifact and `train`-split metadata. At the same time, the remaining `-0.048073` (`-24.9%`) gap to the end-to-end Transformer confirms Part 9's core conclusion: the dominant structural cost of Pattern A is **embedding staleness** (not seeing `validation_token` and capping recall at `0.841535`), not downstream MLP reranking capacity.

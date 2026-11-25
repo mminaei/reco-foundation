@@ -58,6 +58,32 @@ TRANSFORMER_E2E_TEST_METRICS: dict[str, float] = {
     "ndcg@10": 0.193148,
     "mrr@10": 0.155590,
 }
+PART9_LINEAR_TEST_METRICS: dict[str, float] = {
+    "hr@10": 0.247390,
+    "ndcg@10": 0.140473,
+    "mrr@10": 0.107881,
+}
+PART9_BROKEN_MLP_TEST_METRICS: dict[str, float] = {
+    "hr@10": 0.090353,
+    "ndcg@10": 0.059895,
+    "mrr@10": 0.050376,
+}
+PART9_STAGE1_TEST_NDCG = 0.14136705294688923
+PART9_CASCADE_LATENCY_MS: dict[str, float] = {
+    "p50_ms": 0.778,
+    "p99_ms": 0.990,
+}
+
+RANK_BUCKETS: tuple[tuple[int, int], ...] = (
+    (0, 10),
+    (10, 50),
+    (50, 100),
+    (100, 180),
+    (180, 199),
+    (199, 210),
+    (210, 300),
+    (300, 500),
+)
 
 SCALAR_FEATURE_NAMES: tuple[str, ...] = (
     "dot",
@@ -80,6 +106,7 @@ NUM_HOLDOUT_USERS = 10_000
 DEFAULT_RETRIEVAL_CHUNK_SIZE = 4096
 DEFAULT_EVAL_BATCH_USERS = 512
 DEFAULT_BATCH_SIZE = 8192
+DEFAULT_USER_BATCH_SIZE = 64
 DEFAULT_LR = 1e-3
 DEFAULT_MAX_EPOCHS = 30
 DEFAULT_PATIENCE = 5
@@ -152,6 +179,25 @@ class FeatureScaler:
             name: {"mean": float(m), "std": float(s)}
             for name, m, s in zip(SCALAR_FEATURE_NAMES, means, stds)
         }
+
+
+@dataclass(frozen=True)
+class TrainingPool:
+    """Full Stage 1 top-K training pool per ranker-train user (+ appended positive when missed)."""
+
+    items: np.ndarray  # (num_train_users, K + 1), int32; slot K is 0 when not appended
+    valid_mask: np.ndarray  # (num_train_users, K + 1), bool
+    pos_col: np.ndarray  # (num_train_users,), int64; index in [0, K] of positive item
+    appended_count: int
+    num_valid_pairs: int
+
+    @property
+    def num_users(self) -> int:
+        return int(self.items.shape[0])
+
+    @property
+    def pool_width(self) -> int:
+        return int(self.items.shape[1])
 
 
 class LinearRanker(nn.Module):
@@ -256,6 +302,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_EVAL_BATCH_USERS,
     )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument(
+        "--user-batch-size",
+        type=int,
+        default=DEFAULT_USER_BATCH_SIZE,
+        help="Users per optimizer step for --fixed-mlp listwise training.",
+    )
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--max-epochs", type=int, default=DEFAULT_MAX_EPOCHS)
     parser.add_argument("--patience", type=int, default=DEFAULT_PATIENCE)
@@ -276,7 +328,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run only Task 5 latency benchmark using saved MLP checkpoint (never touches test set).",
     )
+    parser.add_argument(
+        "--fixed-mlp",
+        action="store_true",
+        help=(
+            "Run Part 9.1 fixed MLP mode: full Stage 1 top-500 training pool (+ appended positive "
+            "when outside top-500), listwise softmax cross-entropy loss, and holdout top-500 cascade "
+            "early stopping."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.fixed_mlp and args.latency_only:
+        raise ValueError("--fixed-mlp cannot be combined with --latency-only")
+    if args.user_batch_size <= 0:
+        raise ValueError(f"--user-batch-size must be positive, got {args.user_batch_size}")
     args.artifact_dir = args.artifact_dir.expanduser().resolve()
     args.data_dir = args.data_dir.expanduser().resolve()
     args.genre_map_path = args.genre_map_path.expanduser().resolve()
@@ -1834,6 +1899,964 @@ def benchmark_latency(
     }
 
 
+@torch.no_grad()
+def build_full_top_k_training_pool(
+    train_user_idx: np.ndarray,
+    val_top_tokens: np.ndarray,
+    val_tokens: np.ndarray,
+    seq_data: SequenceData,
+    *,
+    device: torch.device,
+    verify_chunk_users: int = 16_384,
+) -> TrainingPool:
+    """Build full Stage 1 top-K training pool for ranker-train users, appending missed positives.
+
+    For each ranker-train user:
+      - Start from their exact Stage 1 top-K validation candidate list (train history masked).
+      - If val_tokens[u] is already inside top-K, valid length is K and slot K is padding (0).
+      - If val_tokens[u] is outside top-K, append val_tokens[u] at slot K (valid length K + 1).
+    """
+    num_train = len(train_user_idx)
+    k = int(val_top_tokens.shape[1])
+    num_items = seq_data.num_items
+
+    train_top = val_top_tokens[train_user_idx]
+    train_val = val_tokens[train_user_idx]
+
+    matches = train_top == train_val[:, None]
+    if int(matches.sum(axis=1).max()) > 1:
+        raise AssertionError("Duplicate positive validation token found inside Stage 1 top-K")
+    in_top = matches.any(axis=1)
+    appended_mask = ~in_top
+    appended_count = int(appended_mask.sum())
+
+    pool_items = np.zeros((num_train, k + 1), dtype=np.int32)
+    pool_items[:, :k] = train_top
+    pool_items[appended_mask, k] = train_val[appended_mask]
+
+    valid_mask = np.ones((num_train, k + 1), dtype=bool)
+    valid_mask[:, k] = appended_mask
+
+    pos_col = np.where(in_top, np.argmax(matches, axis=1), k).astype(np.int64)
+    num_valid_pairs = int(num_train * k + appended_count)
+
+    # Exhaustive integrity checks across every ranker-train user.
+    row_arange = np.arange(num_train, dtype=np.int64)
+    if not np.array_equal(pool_items[row_arange, pos_col], train_val):
+        raise AssertionError("Positive column index does not match validation target")
+    if not bool(valid_mask[row_arange, pos_col].all()):
+        raise AssertionError("Positive column is marked invalid")
+    if int(pool_items[valid_mask].min()) < 1 or int(pool_items[valid_mask].max()) > num_items:
+        raise AssertionError("Valid pool items contain out-of-range token IDs")
+    if int(pool_items[~valid_mask].max(initial=0)) != 0 or int(pool_items[~valid_mask].min(initial=0)) != 0:
+        raise AssertionError("Invalid padding slots must contain token 0")
+
+    offsets_gpu = torch.from_numpy(seq_data.train_offsets).to(device)
+    sorted_hist_gpu = torch.from_numpy(seq_data.sorted_history_tokens).to(device)
+    width = k + 1
+
+    for start in range(0, num_train, verify_chunk_users):
+        end = min(start + verify_chunk_users, num_train)
+        bsz = end - start
+        items_chunk = torch.from_numpy(pool_items[start:end]).to(device=device, dtype=torch.int32)
+        # Because padding slots hold 0 and valid slots hold >= 1 (at most one 0 per row),
+        # adjacent equality in sorted rows catches any duplicate valid token in the row.
+        sorted_rows = torch.sort(items_chunk, dim=1).values
+        if bool((sorted_rows[:, 1:] == sorted_rows[:, :-1]).any().item()):
+            raise AssertionError(
+                f"Duplicate candidate token detected in training pool chunk [{start}:{end}]"
+            )
+
+        valid_chunk = torch.from_numpy(valid_mask[start:end]).to(device=device)
+        u_chunk = torch.from_numpy(train_user_idx[start:end]).to(device=device, dtype=torch.long)
+        u_flat = u_chunk.unsqueeze(1).expand(bsz, width)[valid_chunk]
+        i_flat = items_chunk[valid_chunk]
+        in_hist = _in_sorted_history(
+            u_flat,
+            i_flat,
+            offsets_gpu,
+            sorted_hist_gpu,
+            seq_data.max_search_steps,
+        )
+        if bool(in_hist.any().item()):
+            raise AssertionError(
+                f"Train-history token leaked into training pool chunk [{start}:{end}]"
+            )
+
+    del offsets_gpu, sorted_hist_gpu
+    return TrainingPool(
+        items=pool_items,
+        valid_mask=valid_mask,
+        pos_col=pos_col,
+        appended_count=appended_count,
+        num_valid_pairs=num_valid_pairs,
+    )
+
+
+def compute_batched_mlp_inputs(
+    u_batch: torch.Tensor,
+    item_batch: torch.Tensor,
+    tables: FeatureTables,
+    scaler: FeatureScaler,
+    *,
+    dot: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Assemble (bsz * width, 3 * D + 7) MLP inputs for a batch of users and candidate lists."""
+    bsz, width = item_batch.shape
+    embed_dim = tables.user_emb.shape[1]
+
+    u_e = tables.user_emb[u_batch].unsqueeze(1).expand(bsz, width, embed_dim)
+    i_e = tables.item_emb[item_batch]
+    prod = u_e * i_e
+    if dot is None:
+        dot = prod.sum(dim=-1)
+
+    u_norm = tables.user_norm[u_batch].unsqueeze(1).expand(bsz, width)
+    i_norm = tables.item_norm[item_batch]
+    cosine = dot / (u_norm * i_norm).clamp_min(EPSILON)
+    log_pop = tables.item_log_pop[item_batch]
+    u_cnt = tables.user_event_count[u_batch].unsqueeze(1).expand(bsz, width)
+    genre_match = torch.bmm(
+        tables.item_genre_weights[item_batch],
+        tables.user_genre_share[u_batch].unsqueeze(-1),
+    ).squeeze(-1)
+
+    raw_scalars = torch.stack(
+        [dot, cosine, log_pop, i_norm, u_norm, u_cnt, genre_match],
+        dim=-1,
+    )
+    scaled_scalars = scaler.transform(raw_scalars)
+    return torch.cat([u_e, i_e, prod, scaled_scalars], dim=-1).reshape(
+        bsz * width, 3 * embed_dim + NUM_SCALAR_FEATURES
+    )
+
+
+@torch.no_grad()
+def fit_scalar_scaler_from_pool(
+    train_user_idx: np.ndarray,
+    pool: TrainingPool,
+    tables: FeatureTables,
+    *,
+    chunk_users: int = 2048,
+) -> FeatureScaler:
+    """Fit exact float64 mean and std strictly on valid ranker-train pool pairs."""
+    device = tables.user_emb.device
+    num_train = len(train_user_idx)
+    width = pool.pool_width
+
+    sum_f64 = torch.zeros(NUM_SCALAR_FEATURES, dtype=torch.float64, device=device)
+    sum_sq_f64 = torch.zeros(NUM_SCALAR_FEATURES, dtype=torch.float64, device=device)
+    total_pairs = 0
+
+    for start in range(0, num_train, chunk_users):
+        end = min(start + chunk_users, num_train)
+        bsz = end - start
+        u_batch = torch.from_numpy(train_user_idx[start:end]).to(device=device, dtype=torch.long)
+        i_batch = torch.from_numpy(pool.items[start:end]).to(device=device, dtype=torch.long)
+        v_batch = torch.from_numpy(pool.valid_mask[start:end]).to(device=device)
+
+        u_flat = u_batch.unsqueeze(1).expand(bsz, width)[v_batch]
+        i_flat = i_batch[v_batch]
+        feats = compute_pair_scalar_features(u_flat, i_flat, tables).to(torch.float64)
+        sum_f64 += feats.sum(dim=0)
+        sum_sq_f64 += (feats * feats).sum(dim=0)
+        total_pairs += int(feats.shape[0])
+
+    if total_pairs != pool.num_valid_pairs:
+        raise AssertionError(
+            f"Scaler pair count ({total_pairs}) != pool valid pair count ({pool.num_valid_pairs})"
+        )
+    mean_f64 = sum_f64 / total_pairs
+    var_f64 = (sum_sq_f64 / total_pairs) - mean_f64 * mean_f64
+    std_f64 = torch.sqrt(var_f64.clamp_min(0.0)).clamp_min(STD_FLOOR)
+    return FeatureScaler(mean=mean_f64.float(), std=std_f64.float())
+
+
+@torch.no_grad()
+def evaluate_holdout_cascade_top500(
+    model: MLPRanker | None,
+    holdout_user_idx: np.ndarray,
+    val_top_tokens: np.ndarray,
+    val_top_dots: np.ndarray,
+    val_tokens: np.ndarray,
+    tables: FeatureTables,
+    scaler: FeatureScaler,
+    *,
+    batch_users: int = DEFAULT_EVAL_BATCH_USERS,
+    k: int = 10,
+) -> dict[str, float]:
+    """Evaluate holdout users as a TRUE top-500 validation cascade (no appending; missed targets score 0)."""
+    device = tables.user_emb.device
+    if model is not None:
+        model.eval()
+    num_holdout = len(holdout_user_idx)
+    num_cands = int(val_top_tokens.shape[1])
+
+    ranks_f64 = torch.arange(1, k + 1, device=device, dtype=torch.float64)
+    discounts = 1.0 / torch.log2(ranks_f64 + 1.0)
+    reciprocals = 1.0 / ranks_f64
+
+    total_hr = 0.0
+    total_ndcg = 0.0
+    total_mrr = 0.0
+
+    for start in range(0, num_holdout, batch_users):
+        end = min(start + batch_users, num_holdout)
+        bsz = end - start
+        u_np = holdout_user_idx[start:end]
+        u_batch = torch.from_numpy(u_np).to(device=device, dtype=torch.long)
+        c_toks = torch.from_numpy(val_top_tokens[u_np]).to(device=device, dtype=torch.long)
+        c_dots = torch.from_numpy(val_top_dots[u_np]).to(device=device, dtype=torch.float32)
+        targets = torch.from_numpy(val_tokens[u_np].astype(np.int64)).to(device=device)
+
+        if model is None:
+            scores = c_dots
+        else:
+            mlp_in = compute_batched_mlp_inputs(u_batch, c_toks, tables, scaler, dot=c_dots)
+            scores = model(mlp_in).view(bsz, num_cands)
+
+        if not torch.isfinite(scores).all():
+            raise AssertionError(
+                f"Non-finite holdout cascade scores in batch [{start}:{end}]"
+            )
+
+        top_pos = torch.topk(scores, k=k, dim=1, largest=True, sorted=True).indices
+        top_toks = c_toks.gather(1, top_pos)
+        hits = top_toks == targets.unsqueeze(1)
+        hits_f64 = hits.to(torch.float64)
+        total_hr += hits.any(dim=1).to(torch.float64).sum().item()
+        total_ndcg += (hits_f64 * discounts).sum().item()
+        total_mrr += (hits_f64 * reciprocals).sum().item()
+
+    return {
+        f"hr@{k}": total_hr / num_holdout,
+        f"ndcg@{k}": total_ndcg / num_holdout,
+        f"mrr@{k}": total_mrr / num_holdout,
+    }
+
+
+@torch.no_grad()
+def diagnose_holdout_top500_mlp_profile(
+    mlp_model: MLPRanker,
+    holdout_user_idx: np.ndarray,
+    val_top_tokens: np.ndarray,
+    val_top_dots: np.ndarray,
+    val_tokens: np.ndarray,
+    tables: FeatureTables,
+    scaler: FeatureScaler,
+    *,
+    batch_users: int = DEFAULT_EVAL_BATCH_USERS,
+    k: int = 10,
+) -> dict[str, Any]:
+    """Compute Part 9's Stage 1 rank-bucket logit diagnostic on the 10,000 holdout users."""
+    device = tables.user_emb.device
+    mlp_model.eval()
+    num_holdout = len(holdout_user_idx)
+    num_cands = int(val_top_tokens.shape[1])
+
+    bucket_sums = {
+        "dot": np.zeros(len(RANK_BUCKETS), dtype=np.float64),
+        "fixed_mlp": np.zeros(len(RANK_BUCKETS), dtype=np.float64),
+    }
+    bucket_counts = np.zeros(len(RANK_BUCKETS), dtype=np.int64)
+    metric_sums = {
+        "dot": np.zeros(3, dtype=np.float64),
+        "fixed_mlp": np.zeros(3, dtype=np.float64),
+    }
+    ranks_f64 = torch.arange(1, k + 1, device=device, dtype=torch.float64)
+    discounts = 1.0 / torch.log2(ranks_f64 + 1.0)
+    reciprocals = 1.0 / ranks_f64
+
+    for start in range(0, num_holdout, batch_users):
+        end = min(start + batch_users, num_holdout)
+        bsz = end - start
+        u_np = holdout_user_idx[start:end]
+        u_batch = torch.from_numpy(u_np).to(device=device, dtype=torch.long)
+        c_toks = torch.from_numpy(val_top_tokens[u_np]).to(device=device, dtype=torch.long)
+        c_dots = torch.from_numpy(val_top_dots[u_np]).to(device=device, dtype=torch.float32)
+        targets = torch.from_numpy(val_tokens[u_np].astype(np.int64)).to(device=device)
+
+        mlp_in = compute_batched_mlp_inputs(u_batch, c_toks, tables, scaler, dot=c_dots)
+        mlp_logits = mlp_model(mlp_in).view(bsz, num_cands)
+
+        for name, score_mat in (("dot", c_dots), ("fixed_mlp", mlp_logits)):
+            top_pos = torch.topk(score_mat, k=k, dim=1, largest=True, sorted=True).indices
+            top_toks = c_toks.gather(1, top_pos)
+            hits = top_toks == targets.unsqueeze(1)
+            hits_f64 = hits.to(torch.float64)
+            metric_sums[name][0] += hits.any(dim=1).to(torch.float64).sum().item()
+            metric_sums[name][1] += (hits_f64 * discounts).sum().item()
+            metric_sums[name][2] += (hits_f64 * reciprocals).sum().item()
+
+            for bi, (lo, hi) in enumerate(RANK_BUCKETS):
+                bucket_sums[name][bi] += score_mat[:, lo:hi].to(torch.float64).sum().item()
+
+        for bi, (lo, hi) in enumerate(RANK_BUCKETS):
+            bucket_counts[bi] += bsz * (hi - lo)
+
+    profile: list[dict[str, Any]] = []
+    mlp_means: list[float] = []
+    for bi, (lo, hi) in enumerate(RANK_BUCKETS):
+        cnt = float(bucket_counts[bi])
+        mean_dot = float(bucket_sums["dot"][bi] / cnt)
+        mean_mlp = float(bucket_sums["fixed_mlp"][bi] / cnt)
+        mlp_means.append(mean_mlp)
+        profile.append(
+            {
+                "rank_range": f"{lo + 1}-{hi}",
+                "mean_dot": mean_dot,
+                "mean_fixed_mlp_logit": mean_mlp,
+            }
+        )
+
+    is_monotone_decreasing = all(
+        mlp_means[i] > mlp_means[i + 1] for i in range(len(mlp_means) - 1)
+    )
+    # Index 4 is "181-199", index 5 is "200-210".
+    delta_across_199 = mlp_means[5] - mlp_means[4]
+
+    holdout_val_top500_metrics = {
+        name: {
+            f"hr@{k}": float(vals[0] / num_holdout),
+            f"ndcg@{k}": float(vals[1] / num_holdout),
+            f"mrr@{k}": float(vals[2] / num_holdout),
+        }
+        for name, vals in metric_sums.items()
+    }
+    return {
+        "holdout_val_top500_metrics": holdout_val_top500_metrics,
+        "mean_logit_by_retrieval_rank": profile,
+        "is_strictly_monotone_decreasing": is_monotone_decreasing,
+        "delta_200_210_minus_181_199": float(delta_across_199),
+    }
+
+
+def train_fixed_mlp_ranker(
+    train_user_idx: np.ndarray,
+    holdout_user_idx: np.ndarray,
+    pool: TrainingPool,
+    val_top_tokens: np.ndarray,
+    val_top_dots: np.ndarray,
+    val_tokens: np.ndarray,
+    tables: FeatureTables,
+    scaler: FeatureScaler,
+    *,
+    lr: float = DEFAULT_LR,
+    user_batch_size: int = DEFAULT_USER_BATCH_SIZE,
+    max_epochs: int = DEFAULT_MAX_EPOCHS,
+    patience: int = DEFAULT_PATIENCE,
+    seed: int = DEFAULT_SEED,
+    eval_batch_users: int = DEFAULT_EVAL_BATCH_USERS,
+) -> tuple[MLPRanker, dict[str, Any]]:
+    """Train Part 9.1 fixed MLP with listwise softmax CE over the full top-500 (+ appended) pool."""
+    set_seed(seed)
+    device = tables.user_emb.device
+    embed_dim = tables.user_emb.shape[1]
+    num_train_users = len(train_user_idx)
+    width = pool.pool_width
+    neg_inf = float("-inf")
+
+    train_u_gpu = torch.from_numpy(train_user_idx.astype(np.int32)).to(device)
+    pool_items_gpu = torch.from_numpy(pool.items).to(device)
+    pool_valid_gpu = torch.from_numpy(pool.valid_mask).to(device)
+    pool_pos_gpu = torch.from_numpy(pool.pos_col).to(device)
+
+    model = MLPRanker(
+        embed_dim=embed_dim,
+        num_scalar_features=NUM_SCALAR_FEATURES,
+        hidden_1=MLP_HIDDEN_1,
+        hidden_2=MLP_HIDDEN_2,
+        dropout=MLP_DROPOUT,
+    ).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+    best_metrics: dict[str, float] | None = None
+    best_epoch = 0
+    best_state: dict[str, torch.Tensor] | None = None
+    epochs_no_improve = 0
+    epoch_logs: list[dict[str, Any]] = []
+    t_train0 = time.perf_counter()
+
+    for epoch in range(1, max_epochs + 1):
+        ep_t0 = time.perf_counter()
+        model.train()
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed + epoch)
+        perm = torch.randperm(num_train_users, generator=gen, device=device)
+
+        loss_sum = torch.zeros((), dtype=torch.float64, device=device)
+        for start in range(0, num_train_users, user_batch_size):
+            rows = perm[start : start + user_batch_size]
+            bsz = int(rows.shape[0])
+            u_b = train_u_gpu[rows].long()
+            i_b = pool_items_gpu[rows].long()
+            valid_b = pool_valid_gpu[rows]
+            pos_b = pool_pos_gpu[rows]
+
+            mlp_in = compute_batched_mlp_inputs(u_b, i_b, tables, scaler)
+            logits = model(mlp_in).view(bsz, width)
+            logits = logits.masked_fill(~valid_b, neg_inf)
+
+            loss = F.cross_entropy(logits, pos_b)
+            if not torch.isfinite(loss):
+                raise RuntimeError(
+                    f"Non-finite listwise cross-entropy loss at epoch {epoch}, step_start={start}"
+                )
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+            loss_sum += loss.detach().to(torch.float64) * bsz
+
+        holdout_metrics = evaluate_holdout_cascade_top500(
+            model,
+            holdout_user_idx,
+            val_top_tokens,
+            val_top_dots,
+            val_tokens,
+            tables,
+            scaler,
+            batch_users=eval_batch_users,
+            k=10,
+        )
+        sync_device(device)
+        ep_s = time.perf_counter() - ep_t0
+        avg_loss = float((loss_sum / num_train_users).item())
+
+        improved = (
+            best_metrics is None
+            or holdout_metrics["ndcg@10"] > best_metrics["ndcg@10"]
+        )
+        if improved:
+            best_metrics = holdout_metrics
+            best_epoch = epoch
+            best_state = copy.deepcopy(model.state_dict())
+            epochs_no_improve = 0
+            marker = " *best*"
+        else:
+            epochs_no_improve += 1
+            marker = ""
+
+        print(
+            f"[FixedMLP] Epoch {epoch:2d}/{max_epochs} | listwise_ce={avg_loss:.6f} | "
+            f"holdout cascade HR@10={holdout_metrics['hr@10']:.6f} "
+            f"NDCG@10={holdout_metrics['ndcg@10']:.6f} "
+            f"MRR@10={holdout_metrics['mrr@10']:.6f} | {ep_s:.2f}s{marker}",
+            flush=True,
+        )
+        epoch_logs.append(
+            {
+                "epoch": epoch,
+                "train_listwise_ce": avg_loss,
+                "holdout_cascade": holdout_metrics,
+                "seconds": ep_s,
+            }
+        )
+        if epochs_no_improve >= patience:
+            print(
+                f"[FixedMLP] Early stopping at epoch {epoch} "
+                f"(best epoch {best_epoch}, patience {patience}).",
+                flush=True,
+            )
+            break
+
+    assert best_state is not None and best_metrics is not None
+    model.load_state_dict(best_state)
+    model.eval()
+    total_train_s = time.perf_counter() - t_train0
+
+    del train_u_gpu, pool_items_gpu, pool_valid_gpu, pool_pos_gpu
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    summary = {
+        "loss": "listwise_softmax_cross_entropy",
+        "user_batch_size": user_batch_size,
+        "lr": lr,
+        "max_epochs": max_epochs,
+        "patience": patience,
+        "selection_metric": "holdout_val_top500_cascade_ndcg@10",
+        "best_epoch": best_epoch,
+        "stopped_epoch": epoch_logs[-1]["epoch"],
+        "best_holdout_cascade_metrics": best_metrics,
+        "train_seconds": total_train_s,
+        "num_params": sum(p.numel() for p in model.parameters()),
+        "epoch_logs": epoch_logs,
+    }
+    return model, summary
+
+
+def verify_fixed_mlp_invariants(
+    mlp_model: MLPRanker,
+    train_user_idx: np.ndarray,
+    holdout_user_idx: np.ndarray,
+    pool: TrainingPool,
+    val_top_tokens: np.ndarray,
+    tables: FeatureTables,
+    scaler: FeatureScaler,
+    *,
+    seed: int,
+) -> None:
+    """Smoke-test mathematical checks: feature parity, masked CE grad parity, permutation invariance."""
+    device = tables.user_emb.device
+    mlp_model.eval()
+
+    # 1. Verify batched feature builder matches compute_pair_scalar_features exactly.
+    sample_rows = np.arange(min(32, pool.num_users), dtype=np.int64)
+    u_b = torch.from_numpy(train_user_idx[sample_rows]).to(device=device, dtype=torch.long)
+    i_b = torch.from_numpy(pool.items[sample_rows]).to(device=device, dtype=torch.long)
+    with torch.no_grad():
+        batched_in = compute_batched_mlp_inputs(u_b, i_b, tables, scaler)
+        u_flat = u_b.unsqueeze(1).expand_as(i_b).reshape(-1)
+        i_flat = i_b.reshape(-1)
+        u_e = tables.user_emb[u_flat]
+        i_e = tables.item_emb[i_flat]
+        prod = u_e * i_e
+        raw_s = compute_pair_scalar_features(u_flat, i_flat, tables, u_emb=u_e, i_emb=i_e, prod=prod)
+        flat_in = torch.cat([u_e, i_e, prod, scaler.transform(raw_s)], dim=-1)
+        feat_diff = float((batched_in - flat_in).abs().max().item())
+    if feat_diff > 1e-5:
+        raise AssertionError(f"Batched MLP input diverged from flat helper: max_diff={feat_diff}")
+    print(f"[Check]  Batched vs flat MLP feature parity verified (max_diff={feat_diff:.2e})", flush=True)
+
+    # 2. Verify masked dense (B, 501) listwise CE matches exact variable-length per-user CE
+    #    on both loss and gradients for a mixed batch of appended & non-appended users.
+    appended_rows = np.flatnonzero(pool.valid_mask[:, -1])[:16]
+    in_top_rows = np.flatnonzero(~pool.valid_mask[:, -1])[:16]
+    mix_rows = np.concatenate([appended_rows, in_top_rows])
+    u_m = torch.from_numpy(train_user_idx[mix_rows]).to(device=device, dtype=torch.long)
+    i_m = torch.from_numpy(pool.items[mix_rows]).to(device=device, dtype=torch.long)
+    v_m = torch.from_numpy(pool.valid_mask[mix_rows]).to(device=device)
+    p_m = torch.from_numpy(pool.pos_col[mix_rows]).to(device=device, dtype=torch.long)
+    width = pool.pool_width
+
+    model_dense = copy.deepcopy(mlp_model).eval()
+    model_loop = copy.deepcopy(mlp_model).eval()
+
+    logits_dense = model_dense(compute_batched_mlp_inputs(u_m, i_m, tables, scaler)).view(
+        len(mix_rows), width
+    )
+    loss_dense = F.cross_entropy(logits_dense.masked_fill(~v_m, float("-inf")), p_m)
+    loss_dense.backward()
+
+    loss_loop_terms: list[torch.Tensor] = []
+    for r in range(len(mix_rows)):
+        valid_len = width if bool(v_m[r, -1].item()) else (width - 1)
+        logits_r = model_loop(
+            compute_batched_mlp_inputs(u_m[r : r + 1], i_m[r : r + 1, :valid_len], tables, scaler)
+        ).view(1, valid_len)
+        loss_loop_terms.append(F.cross_entropy(logits_r, p_m[r : r + 1]))
+    loss_loop = torch.stack(loss_loop_terms).mean()
+    loss_loop.backward()
+
+    loss_diff = abs(float(loss_dense.item()) - float(loss_loop.item()))
+    max_grad_diff = 0.0
+    for (name_a, pa), (_, pb) in zip(model_dense.named_parameters(), model_loop.named_parameters()):
+        assert pa.grad is not None and pb.grad is not None
+        if not torch.isfinite(pa.grad).all():
+            raise AssertionError(f"Non-finite gradient in dense masked CE for {name_a}")
+        max_grad_diff = max(max_grad_diff, float((pa.grad - pb.grad).abs().max().item()))
+    if loss_diff > 1e-5 or max_grad_diff > 1e-5:
+        raise AssertionError(
+            f"Masked dense CE vs variable-length loop mismatch: "
+            f"loss_diff={loss_diff:.2e}, max_grad_diff={max_grad_diff:.2e}"
+        )
+    print(
+        f"[Check]  Masked listwise CE loss & grad parity verified "
+        f"(loss_diff={loss_diff:.2e}, max_grad_diff={max_grad_diff:.2e})",
+        flush=True,
+    )
+
+    # 3. Verify column-order / candidate permutation invariance on 500 holdout users.
+    rng_perm = np.random.default_rng(seed + 999)
+    sample_h = holdout_user_idx[:500]
+    num_cands = int(val_top_tokens.shape[1])
+    col_perm = rng_perm.permutation(num_cands)
+    with torch.no_grad():
+        u_h = torch.from_numpy(sample_h).to(device=device, dtype=torch.long)
+        i_orig = torch.from_numpy(val_top_tokens[sample_h]).to(device=device, dtype=torch.long)
+        i_perm = torch.from_numpy(val_top_tokens[sample_h][:, col_perm]).to(
+            device=device, dtype=torch.long
+        )
+        s_orig = mlp_model(compute_batched_mlp_inputs(u_h, i_orig, tables, scaler)).view(
+            len(sample_h), num_cands
+        )
+        s_perm = mlp_model(compute_batched_mlp_inputs(u_h, i_perm, tables, scaler)).view(
+            len(sample_h), num_cands
+        )
+        max_perm_diff = float((s_orig[:, col_perm] - s_perm).abs().max().item())
+    if max_perm_diff > 1e-5:
+        raise AssertionError(f"Column-order invariance check failed: max_diff={max_perm_diff}")
+    print(
+        f"[Check]  Column-order invariance verified on 500 holdout users "
+        f"(max_diff={max_perm_diff:.2e})",
+        flush=True,
+    )
+
+
+def run_fixed_mlp_mode(
+    args: argparse.Namespace,
+    artifact: EmbeddingArtifact,
+    seq_data: SequenceData,
+    tables: FeatureTables,
+    device: torch.device,
+    t_all0: float,
+) -> None:
+    """Execute Part 9.1: retrain ONLY the MLP on full top-500 pool with listwise softmax CE."""
+    # Task 1: Stage 1 validation retrieval (identical to Part 9) + full top-500 training pool.
+    t1 = time.perf_counter()
+    val_top_tokens, val_top_dots = retrieve_top_k_candidates(
+        tables,
+        seq_data.train_offsets,
+        seq_data.train_tokens,
+        extra_mask_tokens=None,
+        k=NUM_CANDIDATES,
+        chunk_size=args.retrieval_chunk_size,
+    )
+    val_recall_500 = compute_recall_at_k(val_top_tokens, seq_data.val_tokens)
+    val_ret_s = time.perf_counter() - t1
+    print(
+        f"[Task 1] Validation retrieval top-{NUM_CANDIDATES} done in {val_ret_s:.2f}s | "
+        f"Val Recall@{NUM_CANDIDATES} = {val_recall_500:.6f}",
+        flush=True,
+    )
+
+    dummy_scaler = FeatureScaler(
+        mean=torch.zeros(NUM_SCALAR_FEATURES, device=device),
+        std=torch.ones(NUM_SCALAR_FEATURES, device=device),
+    )
+    val_dot_metrics = evaluate_cascade_on_split(
+        None,
+        val_top_tokens,
+        val_top_dots,
+        seq_data,
+        tables,
+        dummy_scaler,
+        split="val",
+        is_mlp=False,
+        batch_users=args.eval_batch_users,
+        k=10,
+    )
+    ckpt_val_ndcg = float(
+        artifact.manifest["checkpoint"]["metadata"]["best_val_metrics"]["ndcg@10"]
+    )
+    if abs(val_dot_metrics["ndcg@10"] - ckpt_val_ndcg) > 1e-5:
+        raise AssertionError(
+            f"Stage 1 val NDCG@10 ({val_dot_metrics['ndcg@10']:.6f}) diverged from "
+            f"manifest ({ckpt_val_ndcg:.6f})"
+        )
+    print(
+        f"[Check]  Stage 1 val full-catalog metrics match manifest: "
+        f"HR@10={val_dot_metrics['hr@10']:.6f}, NDCG@10={val_dot_metrics['ndcg@10']:.6f}, "
+        f"MRR@10={val_dot_metrics['mrr@10']:.6f}",
+        flush=True,
+    )
+
+    t_pool = time.perf_counter()
+    train_user_idx, holdout_user_idx = split_users(
+        artifact.user_ids, num_holdout=NUM_HOLDOUT_USERS, seed=args.seed
+    )
+    pool = build_full_top_k_training_pool(
+        train_user_idx,
+        val_top_tokens,
+        seq_data.val_tokens,
+        seq_data,
+        device=device,
+    )
+    holdout_missed_count = int(
+        (~(val_top_tokens[holdout_user_idx] == seq_data.val_tokens[holdout_user_idx, None]).any(axis=1)).sum()
+    )
+    scaler = fit_scalar_scaler_from_pool(train_user_idx, pool, tables)
+    pool_prep_s = time.perf_counter() - t_pool
+    appended_count = pool.appended_count
+    num_valid_pairs = pool.num_valid_pairs
+    appended_frac = appended_count / float(pool.num_users)
+    print(
+        f"[Task 1] Built full top-{NUM_CANDIDATES} training pool for {pool.num_users:,} train users "
+        f"in {pool_prep_s:.2f}s | appended positives = {appended_count:,} / {pool.num_users:,} "
+        f"({appended_frac * 100:.2f}%) | valid train pairs = {num_valid_pairs:,}",
+        flush=True,
+    )
+    print(
+        f"[Task 1] Holdout ({len(holdout_user_idx):,} users): {holdout_missed_count:,} "
+        f"({holdout_missed_count / len(holdout_user_idx) * 100:.2f}%) outside top-{NUM_CANDIDATES} "
+        f"(NEVER appended; recall ceiling stays honest).",
+        flush=True,
+    )
+    print("[Task 1] Ranker-train pool scalar feature stats (mean / std):", flush=True)
+    for fname, stat in scaler.to_dict().items():
+        print(f"  {fname:22s}: mean={stat['mean']:10.5f}, std={stat['std']:10.5f}", flush=True)
+
+    holdout_dot_cascade = evaluate_holdout_cascade_top500(
+        None,
+        holdout_user_idx,
+        val_top_tokens,
+        val_top_dots,
+        seq_data.val_tokens,
+        tables,
+        scaler,
+        batch_users=args.eval_batch_users,
+        k=10,
+    )
+    print(
+        f"[Task 2] Holdout TRUE top-{NUM_CANDIDATES} cascade baseline (Stage 1 raw dot): "
+        f"HR@10={holdout_dot_cascade['hr@10']:.6f}, "
+        f"NDCG@10={holdout_dot_cascade['ndcg@10']:.6f}, "
+        f"MRR@10={holdout_dot_cascade['mrr@10']:.6f}",
+        flush=True,
+    )
+
+    # Task 2: Train fixed MLP with listwise softmax cross entropy & true holdout cascade early stopping.
+    max_epochs = 1 if args.smoke_test else args.max_epochs
+    mlp_model, mlp_summary = train_fixed_mlp_ranker(
+        train_user_idx,
+        holdout_user_idx,
+        pool,
+        val_top_tokens,
+        val_top_dots,
+        seq_data.val_tokens,
+        tables,
+        scaler,
+        lr=args.lr,
+        user_batch_size=args.user_batch_size,
+        max_epochs=max_epochs,
+        patience=args.patience,
+        seed=args.seed,
+        eval_batch_users=args.eval_batch_users,
+    )
+
+    # Task 3: Reproduce Part 9's Stage 1 rank-bucket logit diagnostic on the 10,000 holdout users.
+    holdout_diag = diagnose_holdout_top500_mlp_profile(
+        mlp_model,
+        holdout_user_idx,
+        val_top_tokens,
+        val_top_dots,
+        seq_data.val_tokens,
+        tables,
+        scaler,
+        batch_users=args.eval_batch_users,
+        k=10,
+    )
+    print("\n=== Task 3: Holdout Top-500 Rank-Bucket Diagnostic (10,000 holdout users) ===", flush=True)
+    for name, m in holdout_diag["holdout_val_top500_metrics"].items():
+        print(
+            f"  {name:10s}: HR@10={m['hr@10']:.6f}, NDCG@10={m['ndcg@10']:.6f}, "
+            f"MRR@10={m['mrr@10']:.6f}",
+            flush=True,
+        )
+    print(
+        f"  Strictly monotone decreasing: {holdout_diag['is_strictly_monotone_decreasing']} | "
+        f"Delta (200-210 minus 181-199): {holdout_diag['delta_200_210_minus_181_199']:+.4f}",
+        flush=True,
+    )
+    for row in holdout_diag["mean_logit_by_retrieval_rank"]:
+        print(
+            f"  ranks {row['rank_range']:7s}: dot={row['mean_dot']:+7.3f} | "
+            f"fixed_mlp={row['mean_fixed_mlp_logit']:+7.3f}",
+            flush=True,
+        )
+
+    diag_mlp_ndcg = holdout_diag["holdout_val_top500_metrics"]["fixed_mlp"]["ndcg@10"]
+    best_mlp_ndcg = mlp_summary["best_holdout_cascade_metrics"]["ndcg@10"]
+    if abs(diag_mlp_ndcg - best_mlp_ndcg) > 1e-12:
+        raise AssertionError(
+            f"Diagnostic holdout NDCG@10 ({diag_mlp_ndcg:.12f}) != "
+            f"best checkpoint holdout NDCG@10 ({best_mlp_ndcg:.12f})"
+        )
+
+    if args.smoke_test:
+        verify_fixed_mlp_invariants(
+            mlp_model,
+            train_user_idx,
+            holdout_user_idx,
+            pool,
+            val_top_tokens,
+            tables,
+            scaler,
+            seed=args.seed,
+        )
+        print(
+            f"\n[Smoke Test --fixed-mlp] Completed in {time.perf_counter() - t_all0:.2f}s "
+            "(test set untouched).",
+            flush=True,
+        )
+        return
+
+    del val_top_tokens, val_top_dots, pool
+
+    # Task 4: Final Protocol A Test Evaluation (all 162,541 users, fixed MLP evaluated ONCE).
+    t4 = time.perf_counter()
+    test_top_tokens, test_top_dots = retrieve_top_k_candidates(
+        tables,
+        seq_data.train_offsets,
+        seq_data.train_tokens,
+        extra_mask_tokens=seq_data.val_tokens,
+        k=NUM_CANDIDATES,
+        chunk_size=args.retrieval_chunk_size,
+    )
+    test_recall_500 = compute_recall_at_k(test_top_tokens, seq_data.test_tokens)
+    test_ret_s = time.perf_counter() - t4
+    print(
+        f"\n[Task 4] Test retrieval top-{NUM_CANDIDATES} done in {test_ret_s:.2f}s | "
+        f"Test Recall@{NUM_CANDIDATES} = {test_recall_500:.6f}",
+        flush=True,
+    )
+
+    test_stage1_dot = evaluate_cascade_on_split(
+        None,
+        test_top_tokens,
+        test_top_dots,
+        seq_data,
+        tables,
+        scaler,
+        split="test",
+        is_mlp=False,
+        batch_users=args.eval_batch_users,
+        k=10,
+    )
+    if abs(test_stage1_dot["ndcg@10"] - PART9_STAGE1_TEST_NDCG) > 1e-6:
+        raise AssertionError(
+            f"Stage 1 test NDCG@10 ({test_stage1_dot['ndcg@10']:.6f}) diverged from "
+            f"Part 9 ({PART9_STAGE1_TEST_NDCG:.6f})"
+        )
+
+    test_cascade_fixed_mlp = evaluate_cascade_on_split(
+        mlp_model,
+        test_top_tokens,
+        test_top_dots,
+        seq_data,
+        tables,
+        scaler,
+        split="test",
+        is_mlp=True,
+        batch_users=args.eval_batch_users,
+        k=10,
+    )
+    test_eval_s = time.perf_counter() - t4
+
+    print("\n=== Task 4: Protocol A Test Results (all 162,541 users) ===", flush=True)
+    print(f"Retriever Recall@500 (Val):  {val_recall_500:.6f}", flush=True)
+    print(f"Retriever Recall@500 (Test): {test_recall_500:.6f}", flush=True)
+    print(
+        f"Best holdout cascade NDCG@10 (epoch {mlp_summary['best_epoch']}): "
+        f"{mlp_summary['best_holdout_cascade_metrics']['ndcg@10']:.6f}",
+        flush=True,
+    )
+    print(
+        f"Transformer end-to-end (restated): HR@10={TRANSFORMER_E2E_TEST_METRICS['hr@10']:.6f}, "
+        f"NDCG@10={TRANSFORMER_E2E_TEST_METRICS['ndcg@10']:.6f}, "
+        f"MRR@10={TRANSFORMER_E2E_TEST_METRICS['mrr@10']:.6f}",
+        flush=True,
+    )
+    print(
+        f"Stage 1 dot product only:          HR@10={test_stage1_dot['hr@10']:.6f}, "
+        f"NDCG@10={test_stage1_dot['ndcg@10']:.6f}, "
+        f"MRR@10={test_stage1_dot['mrr@10']:.6f}",
+        flush=True,
+    )
+    print(
+        f"Cascade + linear (Part 9):         HR@10={PART9_LINEAR_TEST_METRICS['hr@10']:.6f}, "
+        f"NDCG@10={PART9_LINEAR_TEST_METRICS['ndcg@10']:.6f}, "
+        f"MRR@10={PART9_LINEAR_TEST_METRICS['mrr@10']:.6f}",
+        flush=True,
+    )
+    print(
+        f"Cascade + broken MLP (Part 9):     HR@10={PART9_BROKEN_MLP_TEST_METRICS['hr@10']:.6f}, "
+        f"NDCG@10={PART9_BROKEN_MLP_TEST_METRICS['ndcg@10']:.6f}, "
+        f"MRR@10={PART9_BROKEN_MLP_TEST_METRICS['mrr@10']:.6f}",
+        flush=True,
+    )
+    print(
+        f"Cascade + fixed MLP (Part 9.1):    HR@10={test_cascade_fixed_mlp['hr@10']:.6f}, "
+        f"NDCG@10={test_cascade_fixed_mlp['ndcg@10']:.6f}, "
+        f"MRR@10={test_cascade_fixed_mlp['mrr@10']:.6f}",
+        flush=True,
+    )
+    print(
+        f"Latency: unchanged (identical architecture & top-{NUM_CANDIDATES} pool); "
+        f"Part 9 latency stands (p50={PART9_CASCADE_LATENCY_MS['p50_ms']:.3f} ms, "
+        f"p99={PART9_CASCADE_LATENCY_MS['p99_ms']:.3f} ms).",
+        flush=True,
+    )
+
+    del test_top_tokens, test_top_dots
+
+    # Save gitignored checkpoint & summary JSON to distinct Part 9.1 filenames.
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = args.output_dir / f"mlp_ranker_fixed_seed{args.seed}.pt"
+    torch.save(
+        {
+            "mode": "part_9_1_fixed_mlp",
+            "state_dict": mlp_model.state_dict(),
+            "scaler": scaler.to_dict(),
+            "feature_names": list(SCALAR_FEATURE_NAMES),
+            "artifact_version": artifact.version,
+            "arch": {
+                "embed_dim": artifact.embed_dim,
+                "num_scalar_features": NUM_SCALAR_FEATURES,
+                "hidden_1": MLP_HIDDEN_1,
+                "hidden_2": MLP_HIDDEN_2,
+                "dropout": MLP_DROPOUT,
+            },
+        },
+        ckpt_path,
+    )
+
+    total_runtime_s = time.perf_counter() - t_all0
+    report = {
+        "mode": "part_9_1_fixed_mlp",
+        "timestamp": datetime.datetime.now().astimezone().isoformat(),
+        "artifact_version": artifact.version,
+        "seed": args.seed,
+        "device": torch.cuda.get_device_name(device) if device.type == "cuda" else str(device),
+        "torch_version": torch.__version__,
+        "counts": {
+            "num_users": artifact.num_users,
+            "num_items": artifact.num_items,
+            "ranker_train_users": int(len(train_user_idx)),
+            "ranker_holdout_users": int(len(holdout_user_idx)),
+            "candidates_per_user": NUM_CANDIDATES,
+            "appended_positive_train_users": appended_count,
+            "appended_positive_train_fraction": appended_frac,
+            "valid_ranker_train_pairs": num_valid_pairs,
+            "holdout_missed_top500_users": holdout_missed_count,
+            "holdout_missed_top500_fraction": holdout_missed_count / float(len(holdout_user_idx)),
+        },
+        "retrieval": {
+            "val_recall_at_500": val_recall_500,
+            "test_recall_at_500": test_recall_500,
+            "val_stage1_dot_full_catalog": val_dot_metrics,
+            "val_retrieval_seconds": val_ret_s,
+            "test_retrieval_seconds": test_ret_s,
+        },
+        "scaler": scaler.to_dict(),
+        "holdout_dot_cascade_baseline": holdout_dot_cascade,
+        "holdout_val_top500_diagnostic": holdout_diag,
+        "fixed_mlp_ranker": mlp_summary,
+        "test_results": {
+            "transformer_e2e_restated": TRANSFORMER_E2E_TEST_METRICS,
+            "stage1_dot_only": test_stage1_dot,
+            "cascade_linear_part9": PART9_LINEAR_TEST_METRICS,
+            "cascade_broken_mlp_part9": PART9_BROKEN_MLP_TEST_METRICS,
+            "cascade_fixed_mlp": test_cascade_fixed_mlp,
+            "test_eval_seconds": test_eval_s,
+        },
+        "latency_note": (
+            "Unchanged from Part 9 (identical architecture and top-500 pool size): "
+            f"p50={PART9_CASCADE_LATENCY_MS['p50_ms']:.3f} ms, "
+            f"p99={PART9_CASCADE_LATENCY_MS['p99_ms']:.3f} ms."
+        ),
+        "total_runtime_seconds": total_runtime_s,
+    }
+    report_path = args.output_dir / f"summary_fixed_mlp_seed{args.seed}.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"\nSaved fixed MLP checkpoint ({ckpt_path.name}) and summary JSON ({report_path.name}) "
+        f"to {args.output_dir} (total runtime: {total_runtime_s:.2f}s).",
+        flush=True,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     t_all0 = time.perf_counter()
@@ -1841,7 +2864,7 @@ def main(argv: list[str] | None = None) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
         f"=== Pattern A Downstream Ranker (seed={args.seed}, device={device}, "
-        f"smoke_test={args.smoke_test}) ===",
+        f"fixed_mlp={args.fixed_mlp}, smoke_test={args.smoke_test}) ===",
         flush=True,
     )
 
@@ -1863,6 +2886,10 @@ def main(argv: list[str] | None = None) -> None:
         f"({time.perf_counter() - t0:.2f}s)",
         flush=True,
     )
+
+    if args.fixed_mlp:
+        run_fixed_mlp_mode(args, artifact, seq_data, tables, device, t_all0)
+        return
 
     if args.latency_only:
         mlp_ckpt_path = args.output_dir / f"mlp_ranker_seed{args.seed}.pt"

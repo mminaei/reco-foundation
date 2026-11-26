@@ -1,0 +1,57 @@
+# RecBole 1.2.1 config for BPR on MovieLens 25M (Protocol A exact split)
+# Full-catalog ranking only (no sampled evaluation).
+
+# Environment
+gpu_id: '0'
+use_gpu: True
+seed: 42
+reproducibility: True
+state: INFO
+show_progress: False
+checkpoint_dir: crosscheck/recbole/saved/bpr
+save_dataset: False
+save_dataloaders: False
+
+# Dataset (exact Protocol A split via benchmark files)
+data_path: crosscheck/recbole/dataset
+dataset: ml25m
+benchmark_filename: ['train', 'valid', 'test']
+load_col:
+  inter: ['user_id', 'item_id']
+
+# Model (aligned to Part 2 Baseline 1: BPR-MF)
+model: BPR
+embedding_size: 64
+
+# Training
+epochs: 100
+train_batch_size: 8192
+learner: adam
+learning_rate: 0.001
+weight_decay: 0.0
+train_neg_sample_args:
+  distribution: uniform
+  sample_num: 1
+  alpha: 1.0
+  dynamic: False
+  candidate_num: 0
+eval_step: 1
+stopping_step: 10
+
+# Evaluation (strictly full-catalog ranking over all 59,047 items, history masked)
+repeatable: False
+eval_args:
+  group_by: user
+  order: RO
+  split: {'LS': 'valid_and_test'}
+  mode:
+    valid: full
+    test: full
+metrics: ['Hit', 'NDCG', 'MRR']
+topk: [10]
+valid_metric: NDCG@10
+valid_metric_bigger: True
+# FullSortEvalDataLoader divides eval_batch_size by item_num (59,048) for general models:
+# 512 * 59048 = 30232576 -> 512 users per eval batch (matching Part 2 eval_batch_size=512).
+eval_batch_size: 30232576
+metric_decimal_place: 6

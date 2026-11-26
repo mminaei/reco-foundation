@@ -1,0 +1,8 @@
+# Generated RecBole benchmark datasets, logs, and checkpoints (not committed)
+dataset/
+logs/
+saved/
+log/
+log_tensorboard/
+__pycache__/
+*.pyc

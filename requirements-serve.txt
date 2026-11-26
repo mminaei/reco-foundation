@@ -1,0 +1,6 @@
+# Serving and API test dependencies for src/serve.py (Part 13).
+# Core numerical/data packages (numpy, pandas, pyarrow) are already provided by the base environment.
+fastapi==0.165.0  # HTTP API framework for the embedding serving endpoints
+uvicorn==0.54.0   # ASGI server to run src.serve:app
+httpx==0.29.0     # HTTP client transport required by FastAPI TestClient
+pytest==9.2.0     # Test runner for tests/test_serve.py

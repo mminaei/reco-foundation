@@ -24,11 +24,11 @@ Downstream Week 2 parts consume this versioned embedding artifact exclusively an
 - **Export script:** `src/export_embeddings.py`
 - **Code commit at export time:** `7d9eec24c55f99b317daad3c2defde3cd203f080` (`git_tracked_dirty=false`)
 - **Inference hardware / precision:** `NVIDIA GeForce RTX 5080 Laptop GPU`, `bf16` autocast, batch size `512`
-- **Checkpoint path:** `/home/mohsen/data/movielens/processed/checkpoints/transformer_v1_direct_seed43_fullattn_fullsoftmax.pt`
+- **Checkpoint path:** `~/data/movielens/processed/checkpoints/transformer_v1_direct_seed43_fullattn_fullsoftmax.pt`
 - **Checkpoint SHA-256:** `9fd00d0f81153d48aa55a5d3ec728f5fbbb8a45a6110d103743038024340ad5d`
 - **Checkpoint settings (from `.pt` metadata):** `mode=direct, seed=43, num_items=59047, dim=256, max_len=500, layers=7, heads=8, window=0, genre_profile=off, dropout=0.2, loss=full_softmax, best_epoch=50, trainable_params=20777216, tag=fullattn_fullsoftmax`
 - **Results table settings (`results/transformer_v1.md`):** `dim=256, max_len=500, layers=7, heads=8, window=0, genre_profile=off, dropout=0.2, lr=0.001, batch_size=64, loss=full_softmax, epochs=50, patience=6, prec=bf16, tag=fullattn_fullsoftmax`
-- **Data directory:** `/home/mohsen/data/movielens/processed` (Protocol A)
+- **Data directory:** `~/data/movielens/processed` (Protocol A)
 - **`sequences.parquet` SHA-256:** `3b45725039f0283783ff4a8c384ceab68ffbeb014af89e2b01e696515a84d0b2`
 - **`items.parquet` SHA-256:** `0e5d0ffa1a216af6a18486f6282a180a83ea3772eb4e4e2cc73bffc201dcafa2`
 

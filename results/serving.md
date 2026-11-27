@@ -19,7 +19,7 @@ EMBEDDING_ARTIFACT_DIR=artifacts/embeddings/fullattn_fullsoftmax_seed43_20261124
 ```
 
 - `EMBEDDING_ARTIFACT_DIR` sets the artifact directory path (defaults to `artifacts/embeddings/fullattn_fullsoftmax_seed43_20261124` when unset). Its directory basename is the `embedding_version` returned on every response and must match `manifest.json["artifact_version"]`.
-- Optional overrides: `RECO_DATA_DIR` (defaults to `manifest.json["data_fingerprints"]["data_dir"]`, `/home/mohsen/data/movielens/processed`) and `MOVIES_CSV_PATH` (defaults to `/home/mohsen/data/movielens/ml-25m/movies.csv`).
+- Optional overrides: `RECO_DATA_DIR` (defaults to `manifest.json["data_fingerprints"]["data_dir"]`, `~/data/movielens/processed`) and `MOVIES_CSV_PATH` (defaults to `~/data/movielens/ml-25m/movies.csv`).
 - On startup, any missing file, shape/dtype/count mismatch against `manifest.json`, non-finite embedding value, or metadata alignment error raises `ArtifactValidationError` and aborts boot cleanly.
 
 ## Endpoint Contract

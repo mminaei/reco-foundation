@@ -162,3 +162,20 @@ Visual verification checklist in an incognito browser tab:
 - [ ] `README.md` Headline Results table, Direct vs. Multiscale table, v2 Ablation Ladder table, and Part-to-Script map render with clean column alignment and no broken markdown syntax.
 - [ ] Spot-check relative links in the Evidence Index (`results/*.md`) and `LICENSE` — all open cleanly on `main`.
 - [ ] Tag `v1.0.0` appears under **Tags / Releases**.
+
+---
+
+## 7. Addendum (2026-11-26): Part 15.1 Path Sanitization
+
+- **Owner decision:** Sanitize the 18 lines containing the build machine's absolute `/home/<user>/...` paths across the 5 frozen provenance/results files in a single cleanup commit on the current tree (no git history rewrite).
+- **Files changed (5):**
+  - `artifacts/embeddings/fullattn_fullsoftmax_seed43_20261124/manifest.json` (4 lines: 8, 37, 39, 43; SHA-256 fingerprints and all non-path values unchanged)
+  - `results/transformer_v1.md` (9 lines: 15–23, checkpoint paths)
+  - `results/transformer_protocol_b.md` (2 lines: 9, 15)
+  - `results/embedding_export.md` (2 lines: 27, 31)
+  - `results/serving.md` (1 line: 22)
+- **Replacement form:** `/home/<user>/...` replaced with `~/...`, preserving the remainder of each path verbatim.
+- **`src/serve.py` check:** No adjustment needed — `src/serve.py` already resolves `manifest.json["data_fingerprints"]["data_dir"]` via `_resolve_path`, which calls `Path(value).expanduser().resolve()`.
+- **Grep verification:** `git grep -n "/home/<user>"` (exact local home path literal) across all tracked files returned **0 hits**.
+- **Test verification:** `~/venv/reco-foundation/bin/python -m pytest -v tests/test_serve.py` passed **`16 / 16`** (`2.11s`), including startup validation against the edited `manifest.json` and the 100-user seed-42 scoring parity test.
+- **History note:** By design, the original absolute path strings remain in earlier git history; this cleanup governs the current tree only.

@@ -16,3 +16,6 @@ checkpoints/
 data/
 *.parquet
 *.csv
+
+# Metaflow local datastore and metadata
+.metaflow/

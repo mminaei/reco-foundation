@@ -142,6 +142,16 @@ python src/tokenize.py \
 python -m pytest -v tests/test_serve.py
 ```
 
+### Metaflow Baseline Pipeline Example
+
+[`examples/metaflow/reco_flow.py`](examples/metaflow/reco_flow.py) packages the Project 1 Protocol A baseline pipeline (data verification + SHA-256 fingerprinting, parallel `foreach` evaluation of Poor Man's Inversion at `decay=1.0` and `0.9`, BPR-MF training via unmodified `src/train_mf.py`, and report assembly) as a local Metaflow `FlowSpec` (`RecoFlow`). With `metaflow` installed, run it end to end from the repository root:
+
+```bash
+python examples/metaflow/reco_flow.py run
+```
+
+See [`results/metaflow_example.md`](results/metaflow_example.md) for the recorded run id, verified dataset fingerprints, and side-by-side comparison against the frozen Part 2 numbers.
+
 ### Part-to-Script and Results Map
 
 | Part | Description | Script(s) / Module(s) | Results Note |

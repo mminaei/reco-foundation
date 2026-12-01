@@ -344,6 +344,8 @@ class SequenceData:
         data_dir: Path = DEFAULT_DATA_DIR,
         *,
         max_users: int | None = None,
+        train_user_frac: float | None = None,
+        frac_seed: int = 42,
         include_genre_profiles: bool = False,
         genre_map_path: Path | None = None,
     ) -> SequenceData:
@@ -364,6 +366,18 @@ class SequenceData:
                 "test_token",
             ],
         )
+        if train_user_frac is not None:
+            if not (0.0 < train_user_frac <= 1.0):
+                raise ValueError(
+                    f"train_user_frac must be in (0.0, 1.0], got {train_user_frac}"
+                )
+            if train_user_frac < 1.0:
+                keep_count = max(1, int(round(seq_table.num_rows * train_user_frac)))
+                rng = np.random.default_rng(frac_seed)
+                keep_indices = np.sort(
+                    rng.choice(seq_table.num_rows, size=keep_count, replace=False)
+                )
+                seq_table = seq_table.take(keep_indices)
         if max_users is not None:
             if max_users < 1:
                 raise ValueError(f"max_users must be positive, got {max_users}")

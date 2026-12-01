@@ -184,6 +184,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     # Smoke-test / subset options (None means full dataset and full epochs)
     parser.add_argument(
+        "--train-user-frac",
+        type=float,
+        default=None,
+        help="Optional fraction of users in (0, 1] to uniformly subsample (default: None = all users).",
+    )
+    parser.add_argument(
+        "--frac-seed",
+        type=int,
+        default=42,
+        help="Random seed for --train-user-frac user subsampling (default: 42).",
+    )
+    parser.add_argument(
         "--max-users",
         type=int,
         default=None,
@@ -890,6 +902,10 @@ def build_key_settings(
     ]
     if run_tag:
         settings_parts.append(f"tag={run_tag}")
+    if getattr(args, "train_user_frac", None) is not None:
+        settings_parts.append(
+            f"train_user_frac={args.train_user_frac:g}, frac_seed={args.frac_seed}"
+        )
     if not is_default_data_dir(args.data_dir):
         settings_parts.append(f"data_dir={normalize_data_dir(args.data_dir)}")
     return ", ".join(settings_parts)
@@ -1033,6 +1049,10 @@ def main() -> None:
         raise ValueError(
             f"--softmax-chunk-size must be positive, got {args.softmax_chunk_size}"
         )
+    if args.train_user_frac is not None and not (0.0 < args.train_user_frac <= 1.0):
+        raise ValueError(
+            f"--train-user-frac must be in (0.0, 1.0], got {args.train_user_frac}"
+        )
     set_seed(args.seed)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1050,6 +1070,8 @@ def main() -> None:
     data = SequenceData.load(
         resolved_data_dir,
         max_users=args.max_users,
+        train_user_frac=args.train_user_frac,
+        frac_seed=args.frac_seed,
         include_genre_profiles=args.genre_profile,
         genre_map_path=args.genre_map_path,
     )
@@ -1551,6 +1573,7 @@ def main() -> None:
         args.max_users is None
         and args.eval_users is None
         and args.max_steps_per_epoch is None
+        and args.train_user_frac is None
     )
     key_settings = build_key_settings(args, use_bf16=use_bf16, run_tag=run_tag)
 

@@ -21,6 +21,10 @@ All numbers below are evaluated on **MovieLens 25M** across all **162,541 users*
 
 *\*Latency is batch-size-1 GPU serving p50 over 500 sampled users (including history masking and top-10 selection, padded `max_len=500`): exact p50 measurements are `3.270 ms` for the end-to-end Transformer (`2.899 ms` score-only), `0.778 ms` (`0.78 ms`) for Pattern A, `3.639 ms` (`3.64 ms`) for Pattern B, and `3.497 ms` (`3.50 ms`; `3.441 ms` standalone cooled) for Pattern C.*
 
+**Scaling Study ([`results/scaling_study.md`](results/scaling_study.md)):**
+- **Catalog scaling:** Batch-1 GPU brute-force retrieval (dot product + top-10, `float32`, `dim=256`, no history masking) scales linearly from `0.332 ms` p50 (`57.66 MiB`) at `59,047` items to `1.716 ms` at `1M` and `7.443 ms` (`4.768 GiB`) at `5M`, crossing `10 ms` p50 at `~6.79M` items—where an ANN index stops being optional.
+- **Training data scaling:** Subsampling Protocol A users with the winning rung-2 setup (`seed=43`, `full_softmax`) yields test NDCG@10 of `0.166163` at `25%` (`40,635` users) and `0.182255` at `50%` (`81,270` users) alongside the reused `100%` point (`0.193148`, `162,541` users); the last doubling still buys `+0.010893` (`+5.98%`), showing diminishing but unsaturated returns (in-sample user populations per fraction).
+
 ---
 
 ## The Story
@@ -170,6 +174,7 @@ See [`results/metaflow_example.md`](results/metaflow_example.md) for the recorde
 | Part 13 | FastAPI serving service, parity check & API test suite | [`src/serve.py`](src/serve.py), [`tests/test_serve.py`](tests/test_serve.py), [`requirements-serve.txt`](requirements-serve.txt) | [serving.md](results/serving.md) |
 | Part 14 | External RecBole 1.2.1 cross-check (isolated Python 3.11 venv) | [`crosscheck/recbole/prepare_data.py`](crosscheck/recbole/prepare_data.py), [`verify_history_semantics.py`](crosscheck/recbole/verify_history_semantics.py), [`run_recbole.py`](crosscheck/recbole/run_recbole.py), [`probe_sasrec_blocker.py`](crosscheck/recbole/probe_sasrec_blocker.py), [`bpr_ml25m.yaml`](crosscheck/recbole/bpr_ml25m.yaml), [`sasrec_ml25m.yaml`](crosscheck/recbole/sasrec_ml25m.yaml) | [recbole_crosscheck.md](results/recbole_crosscheck.md) |
 | Part 15 | README, license, repo hygiene & release checklist | [`README.md`](README.md), [`LICENSE`](LICENSE) | [release_prep.md](results/release_prep.md) |
+| Part 17 | Scaling study: catalog-size retrieval latency & training-data scaling | [`src/benchmark_catalog_scaling.py`](src/benchmark_catalog_scaling.py), [`src/dataset.py`](src/dataset.py), [`src/train_v1.py`](src/train_v1.py) | [scaling_study.md](results/scaling_study.md) |
 
 ---
 
@@ -191,6 +196,7 @@ Every claim and metric above traces directly to a note in `results/`:
 - [results/serving.md](results/serving.md) — Part 13 FastAPI serving contract, 100/100 parity, tests, and latency
 - [results/recbole_crosscheck.md](results/recbole_crosscheck.md) — Part 14 RecBole 1.2.1 external cross-check (BPR strict agreement, SASRec blockers)
 - [results/release_prep.md](results/release_prep.md) — Part 15 release preparation audit, hygiene report, and release checklist
+- [results/scaling_study.md](results/scaling_study.md) — Part 17 scaling study (catalog-size GPU retrieval latency/memory and 25%/50%/100% training data curve)
 
 ## License
 
